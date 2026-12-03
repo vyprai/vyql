@@ -253,6 +253,17 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 			return []nir.Stmt{nir.Return{Value: c.expr(kids[0])}}
 		}
 		return []nir.Stmt{nir.Return{}}
+	case "throw_statement":
+		// `throw e` — the expression still has to be evaluated, and `throw new E(x)` /
+		// `throw make(x)` are calls a binding can label and taint can reach. Terminate
+		// (rather than ExprStmt) so the lowering knows the statement leaves the function
+		// without a normal return — it does not fall through to the next statement, and
+		// inside a try body it resumes in the handler.
+		var value nir.Expr
+		if kids := c.namedChildren(n); len(kids) > 0 {
+			value = c.expr(kids[0])
+		}
+		return []nir.Stmt{nir.Terminate{Value: value, Kind: "throw", Loc: L}}
 	// branch-structured (B1). Java did not evaluate the condition before, so Cond stays
 	// nil → the flattened node set is byte-identical.
 	case "if_statement":
