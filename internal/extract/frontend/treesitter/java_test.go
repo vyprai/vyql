@@ -1463,3 +1463,305 @@ public class TransferCallback {
 		t.Fatal("the request parameter did not reach the sink inside the lambda's body")
 	}
 }
+
+// A field lowers to a bare assignment, so the modifiers that carry its annotations
+// reached no node and no context token: a validation constraint added to an entity
+// field -- the whole of a fix that says "this column now matches a pattern" -- was
+// invisible to every binding, and nothing could separate the two revisions of it.
+// The constraint has to be readable from both scopes a binding writes: the class the
+// field belongs to, and the methods of that class that do the updating.
+func TestJavaFieldAnnotationTokensReachClassAndFunctionContext(t *testing.T) {
+	const vulnerable = `package com.example.profile;
+
+import jakarta.persistence.Entity;
+
+@Entity
+public class UserProfile {
+  @Id
+  private Long id;
+
+  private String nickname;
+
+  public void update(String candidate) {
+    this.nickname = candidate;
+  }
+}`
+	const fixed = `package com.example.profile;
+
+import jakarta.persistence.Entity;
+import jakarta.validation.constraints.Pattern;
+
+@Entity
+public class UserProfile {
+  @Id
+  private Long id;
+
+  @Pattern(regexp = "^[A-Za-z0-9_]+$", groups = UpdateGroup.class)
+  private String nickname;
+
+  public void update(String candidate) {
+    this.nickname = candidate;
+  }
+}`
+
+	// methodTokens lowers src and returns the ContextTokens of the named method.
+	methodTokens := func(t *testing.T, src, method string) []string {
+		t.Helper()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "UserProfile.java")
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prog, err := treesitter.ExtractJava([]string{path}, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		var collect func([]nir.Stmt)
+		collect = func(stmts []nir.Stmt) {
+			for _, st := range stmts {
+				switch x := st.(type) {
+				case nir.ClassDef:
+					collect(x.Body)
+				case nir.FuncDef:
+					if x.Name == method && out == nil {
+						out = x.ContextTokens
+					}
+					collect(x.Body)
+				}
+			}
+		}
+		for _, mod := range prog.Modules {
+			collect(mod.Body)
+		}
+		if out == nil {
+			t.Fatalf("%s method not extracted", method)
+		}
+		return out
+	}
+
+	// classContextTokens lowers src and returns the tokens of the named class's own
+	// class-context event. The event's first token is the class's own name: a nested
+	// class's methods carry the enclosing names too, so a substring match on
+	// `class_name:X` cannot tell one event from another.
+	classContextTokens := func(t *testing.T, src, className string) []string {
+		t.Helper()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "UserProfile.java")
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prog, err := treesitter.ExtractJava([]string{path}, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := lowering.Lower(prog, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes, err := g.AllNodes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range nodes {
+			if n.Type != "code.Call" || n.Prop("callee_path") != "analysis.class.context" {
+				continue
+			}
+			toks := strings.Split(n.Prop("str_args"), "\x00")
+			if len(toks) > 0 && toks[0] == "class_name:"+className {
+				return toks
+			}
+		}
+		t.Fatalf("no class-context event for %s", className)
+		return nil
+	}
+
+	has := func(toks []string, want string) bool {
+		for _, tok := range toks {
+			if tok == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tc := range []struct{ name, src string }{
+		{"vulnerable", vulnerable},
+		{"fixed", fixed},
+	} {
+		for _, scope := range []struct {
+			what string
+			toks []string
+		}{
+			{"method", methodTokens(t, tc.src, "update")},
+			{"class", classContextTokens(t, tc.src, "UserProfile")},
+		} {
+			// what the fix leaves alone is still reported at both scopes
+			if !has(scope.toks, "field_annotation:Id") {
+				t.Errorf("%s %s context lacks the field's @Id: %q", tc.name, scope.what, scope.toks)
+			}
+			// the fix is one annotation on one field; that is all that may differ
+			for _, want := range []string{
+				"field_annotation:Pattern",
+				`field_annotation_arg:regexp="^[A-Za-z0-9_]+$"`,
+				`field_annotation_arg:Pattern:regexp="^[A-Za-z0-9_]+$"`,
+				"field_annotation_arg:Pattern:groups=UpdateGroup.class",
+			} {
+				if got := has(scope.toks, want); got != (tc.name == "fixed") {
+					t.Errorf("%s %s context: %q present=%v, want %v", tc.name, scope.what, want, got, tc.name == "fixed")
+				}
+			}
+		}
+	}
+
+	// the channels stay distinct: a field's annotation is not also reported as one of the
+	// method's own, so a binding over `annotation` keeps meaning the declaration it sits on.
+	fixedMethod := methodTokens(t, fixed, "update")
+	for _, leaked := range []string{"annotation:Pattern", "annotation:Id", "annotation_arg:"} {
+		if has(fixedMethod, leaked) {
+			t.Errorf("a field's annotation reached the method's own annotation channel %q: %q", leaked, fixedMethod)
+		}
+	}
+}
+
+// The per-class save/restore that fieldInitTokens already has: a nested class does not
+// hold its enclosing class's fields, so the enclosing body's annotation facts must not
+// reach the nested class's members -- and the nested class's own must not smear onto the
+// enclosing class's context event.
+func TestJavaFieldAnnotationTokensStayPerClass(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Outer.java")
+	src := []byte(`public class Outer {
+  @Pattern(regexp = "outer")
+  private String outerField;
+
+  public static class Inner {
+    @Size(max = 4)
+    private String innerField;
+
+    public void keep() {}
+  }
+
+  public void run() {}
+}`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := treesitter.ExtractJava([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byClass := map[string][]string{}
+	for _, n := range nodes {
+		if n.Type != "code.Call" || n.Prop("callee_path") != "analysis.class.context" {
+			continue
+		}
+		toks := strings.Split(n.Prop("str_args"), "\x00")
+		if len(toks) > 0 && strings.HasPrefix(toks[0], "class_name:") {
+			byClass[strings.TrimPrefix(toks[0], "class_name:")] = toks
+		}
+	}
+	outer, inner := byClass["Outer"], byClass["Inner"]
+	if outer == nil || inner == nil {
+		t.Fatalf("missing class-context event; events = %q", byClass)
+	}
+	has := func(toks []string, want string) bool {
+		for _, tok := range toks {
+			if tok == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"field_annotation:Pattern", `field_annotation_arg:Pattern:regexp="outer"`} {
+		if !has(outer, want) {
+			t.Errorf("Outer class context lacks %q: %q", want, outer)
+		}
+		if has(inner, want) {
+			t.Errorf("Inner class context inherited the enclosing field's %q: %q", want, inner)
+		}
+	}
+	if !has(inner, "field_annotation:Size") {
+		t.Errorf("Inner class context lacks its own field's annotation: %q", inner)
+	}
+	if has(outer, "field_annotation:Size") {
+		t.Errorf("the nested class's field annotation smeared onto Outer: %q", outer)
+	}
+}
+
+// An entity whose fields carry the constraints often declares no methods at all: the
+// accessors are generated, or nothing in the file reads the field. There is then no
+// FuncDef whose context tokens the class-context walk could collect, so the constraint
+// has to ride the class's own declaration or it reaches nothing.
+func TestJavaFieldAnnotationTokensOnMethodlessClass(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Group.java")
+	src := []byte(`package com.example.group;
+
+import jakarta.persistence.Entity;
+import jakarta.validation.constraints.Pattern;
+
+@Entity
+public class Group {
+  @jakarta.persistence.Id
+  private Long id;
+
+  @Pattern(regexp = "^[a-z][a-z0-9-]{2,31}$", groups = UpdateGroup.class)
+  private String nickname;
+}`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := treesitter.ExtractJava([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toks []string
+	for _, n := range nodes {
+		if n.Type != "code.Call" || n.Prop("callee_path") != "analysis.class.context" {
+			continue
+		}
+		parts := strings.Split(n.Prop("str_args"), "\x00")
+		if len(parts) > 0 && parts[0] == "class_name:Group" {
+			toks = parts
+		}
+	}
+	if toks == nil {
+		t.Fatal("no class-context event for Group")
+	}
+	has := func(want string) bool {
+		for _, tok := range toks {
+			if tok == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{
+		"field_annotation:Id", // the scoped spelling, recorded under its last segment too
+		"field_annotation:jakarta.persistence.Id",
+		"field_annotation:Pattern",
+		`field_annotation_arg:Pattern:regexp="^[a-z][a-z0-9-]{2,31}$"`,
+		"field_annotation_arg:Pattern:groups=UpdateGroup.class",
+	} {
+		if !has(want) {
+			t.Errorf("Group class context lacks %q: %q", want, toks)
+		}
+	}
+}

@@ -315,6 +315,14 @@ type ClassDef struct {
 	// only code written inside it, so an enclosing class cannot see that it declares an
 	// annotated nested class; the lowering turns these into the enclosing class's context.
 	Annotations []string
+	// FieldAnnotations are the syntax-level annotation tokens of the class's own field
+	// declarations, name and arguments together (`field_annotation:Pattern`,
+	// `field_annotation_arg:Pattern:regexp=...`). A field lowers to a bare assignment, so
+	// no node and no function context carries its modifiers; these ride the class's own
+	// context event, which is the one place a class that declares no methods can still be
+	// asked what its fields promise. Like Annotations, they say what the syntax is and
+	// nothing about what it means.
+	FieldAnnotations []string
 	// Exported marks a class as part of the PUBLIC API surface, per the language's own
 	// visibility rules (`public`, `pub`, `export`, and so on) -- an observation about who
 	// can name and construct the type, and nothing more. What construing it MEANS (for

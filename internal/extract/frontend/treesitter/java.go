@@ -27,6 +27,11 @@ type jvConv struct {
 	// not hold its enclosing class's instance fields, so the enclosing body's
 	// field facts must not reach the nested class's members.
 	fieldInitTokens []string
+	// fieldAnnotationTokens holds the enclosing class body's field-annotation
+	// tokens, with the same per-class save/restore discipline as fieldInitTokens
+	// and for the same reason: the annotation sits on the enclosing class's own
+	// field, not on anything the nested class declares.
+	fieldAnnotationTokens []string
 	// hoisted collects statements extracted out of an expression position —
 	// the body of an anonymous class (`new T() { ... }`). They are appended
 	// after the statement containing the expression by stmt, so the class's
@@ -174,12 +179,16 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 		c.classContextTokens = append(c.classContextTokens, c.jvModifierTokens(n, "class_modifier:")...)
 		prevFieldInit := c.fieldInitTokens
 		c.fieldInitTokens = c.jvFieldInitTokens(c.field(n, "body"), c.kind(n) == "interface_declaration")
+		prevFieldAnns := c.fieldAnnotationTokens
+		c.fieldAnnotationTokens = c.jvFieldAnnotationTokens(c.field(n, "body"))
 		cd := nir.ClassDef{Name: name, Body: c.decls(c.field(n, "body")), Loc: L, Bases: bases,
 			Members: c.jvFieldNames(c.field(n, "body")), Annotations: ownAnnotations,
-			Exported: c.javaPublic(n)}
+			FieldAnnotations: c.fieldAnnotationTokens,
+			Exported:         c.javaPublic(n)}
 		c.classParamTokens = prevParams
 		c.classContextTokens = prevContext
 		c.fieldInitTokens = prevFieldInit
+		c.fieldAnnotationTokens = prevFieldAnns
 		c.enumBases = prevEnumBases
 		return []nir.Stmt{cd}
 	case "enum_constant":
@@ -200,9 +209,13 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 		c.classContextTokens = append(append([]string{}, prevContext...), javaClassContextTokens(name, c.enumBases)...)
 		prevFieldInit := c.fieldInitTokens
 		c.fieldInitTokens = c.jvFieldInitTokens(body, false)
-		cd := nir.ClassDef{Name: name, Body: c.decls(body), Loc: L, Bases: c.enumBases}
+		prevFieldAnns := c.fieldAnnotationTokens
+		c.fieldAnnotationTokens = c.jvFieldAnnotationTokens(body)
+		cd := nir.ClassDef{Name: name, Body: c.decls(body), Loc: L, Bases: c.enumBases,
+			FieldAnnotations: c.fieldAnnotationTokens}
 		c.classContextTokens = prevContext
 		c.fieldInitTokens = prevFieldInit
+		c.fieldAnnotationTokens = prevFieldAnns
 		return []nir.Stmt{cd}
 	case "method_declaration", "constructor_declaration":
 		name := c.text(c.field(n, "name"))
@@ -217,6 +230,7 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 		tokens = append(tokens, annotationTokens...)
 		contextTokens := append([]string{}, c.classContextTokens...)
 		contextTokens = append(contextTokens, c.fieldInitTokens...)
+		contextTokens = append(contextTokens, c.fieldAnnotationTokens...)
 		contextTokens = append(contextTokens, annotationTokens...)
 		contextTokens = append(contextTokens, c.jvModifierTokens(n, "function_modifier:")...)
 		contextTokens = append(contextTokens, c.jvSensitiveMetadataExportTokens(n)...)
@@ -778,6 +792,70 @@ func (c *jvConv) jvFieldInitTokens(body *tree_sitter.Node, interfaceBody bool) [
 				prefix = "static_field_init:"
 			}
 			add(prefix + javaBaseTypeName(c.text(c.field(val, "type"))))
+		}
+	}
+	return out
+}
+
+// jvFieldAnnotationTokens reports the annotations each direct field declaration of a
+// class-like body carries, and what each annotation's arguments say:
+// `field_annotation:<A>` for the annotation (both spellings, as a method's own
+// `annotation:` tokens record) and `field_annotation_arg:<arg>` /
+// `field_annotation_arg:<A>:<arg>` for each argument. A field lowers to a bare
+// assignment, so the modifiers that hold its annotations reach no node and no context
+// token — these are the only channel a field's declaration-site annotation has, and the
+// arguments ride along because that is where a constraint's parameters live
+// (`@Pattern(regexp = "...")` says what it constrains with, not merely that it exists).
+// The token names the annotation rather than the field: which field carries it is a
+// question the class's own code answers, and one annotation spelled the same way on two
+// fields dedups to one entry. Nested classes are skipped: their own declaration walks
+// their fields with their own context.
+func (c *jvConv) jvFieldAnnotationTokens(body *tree_sitter.Node) []string {
+	if body == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(tok string) {
+		if tok == "" || seen[tok] || len(out) >= 512 {
+			return
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+	for _, ch := range c.namedChildren(body) {
+		if c.kind(ch) != "field_declaration" && c.kind(ch) != "constant_declaration" {
+			continue
+		}
+		for _, m := range c.namedChildren(ch) {
+			if c.kind(m) != "modifiers" {
+				continue
+			}
+			for _, a := range c.namedChildren(m) {
+				if k := c.kind(a); k != "annotation" && k != "marker_annotation" {
+					continue
+				}
+				name := c.text(c.field(a, "name"))
+				if name == "" {
+					continue
+				}
+				short := lastSeg(name)
+				add("field_annotation:" + name)
+				if short != name {
+					add("field_annotation:" + short)
+				}
+				for _, arg := range c.namedChildren(c.field(a, "arguments")) {
+					text := javaCompactText(c.text(arg))
+					if text == "" {
+						continue
+					}
+					add("field_annotation_arg:" + text)
+					add("field_annotation_arg:" + name + ":" + text)
+					if short != name {
+						add("field_annotation_arg:" + short + ":" + text)
+					}
+				}
+			}
 		}
 	}
 	return out
@@ -1601,13 +1679,17 @@ func (c *jvConv) expr(n *tree_sitter.Node) nir.Expr {
 			prevParams := c.classParamTokens
 			prevContext := c.classContextTokens
 			prevFieldInit := c.fieldInitTokens
+			prevFieldAnns := c.fieldAnnotationTokens
 			c.classParamTokens = append([]string{}, prevParams...)
 			c.classContextTokens = append(append([]string{}, prevContext...), javaClassContextTokens("", []string{base})...)
 			c.fieldInitTokens = c.jvFieldInitTokens(body, false)
-			c.hoisted = append(c.hoisted, nir.ClassDef{Bases: []string{base}, Body: c.decls(body), Loc: L})
+			c.fieldAnnotationTokens = c.jvFieldAnnotationTokens(body)
+			c.hoisted = append(c.hoisted, nir.ClassDef{Bases: []string{base}, Body: c.decls(body), Loc: L,
+				FieldAnnotations: c.fieldAnnotationTokens})
 			c.classParamTokens = prevParams
 			c.classContextTokens = prevContext
 			c.fieldInitTokens = prevFieldInit
+			c.fieldAnnotationTokens = prevFieldAnns
 		}
 		// model `new T(args)` as a constructor call with callee path "T", so
 		// binding applicators can match constructor and type information.
