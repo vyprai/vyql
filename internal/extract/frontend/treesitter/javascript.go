@@ -1028,6 +1028,16 @@ func (c *jsConv) exportedNames(root *tree_sitter.Node) map[string]bool {
 		}
 		switch c.kind(n) {
 		case "export_statement":
+			// `export default <identifier>` is the ESM spelling of `module.exports = fn`
+			// below: the identifier it names — typically a module-level const arrow
+			// function (`const execa = …; export default execa`) — is the public entry.
+			// Only the `value` field is the default export; `export * as ns from …`
+			// names its namespace in a namespace_export node, not here.
+			if v := c.field(n, "value"); v != nil && c.kind(v) == "identifier" {
+				if name := c.text(v); name != "" {
+					out[name] = true
+				}
+			}
 			for _, ch := range c.namedChildren(n) {
 				if c.kind(ch) == "function_declaration" || c.kind(ch) == "generator_function_declaration" {
 					if name := c.text(c.field(ch, "name")); name != "" {
@@ -1036,6 +1046,23 @@ func (c *jsConv) exportedNames(root *tree_sitter.Node) map[string]bool {
 				} else if c.kind(ch) == "class_declaration" || c.kind(ch) == "abstract_class_declaration" {
 					if name := c.text(c.field(ch, "name")); name != "" {
 						out[name] = true
+					}
+				} else if c.kind(ch) == "lexical_declaration" || c.kind(ch) == "variable_declaration" {
+					// `export const <name> = <arrow function>` publishes the arrow as
+					// the API just as `export function` does. The function-valued test
+					// is the same one the declarator lowering applies, so a name is
+					// marked exactly when a FuncDef is emitted for it.
+					for _, d := range c.namedChildren(ch) {
+						if c.kind(d) != "variable_declarator" {
+							continue
+						}
+						name := c.field(d, "name")
+						if name == nil || c.kind(name) != "identifier" {
+							continue
+						}
+						if c.isJsFuncNode(c.field(d, "value")) || c.isFunctionLikeDeclarator(d) {
+							out[c.text(name)] = true
+						}
 					}
 				}
 			}
