@@ -4230,10 +4230,62 @@ func (c *jsConv) funcBody(n *tree_sitter.Node) []nir.Stmt {
 		}
 	}
 	out := c.body(body)
+	if pre := c.defaultParamInits(n); len(pre) > 0 {
+		out = append(pre, out...)
+	}
 	if pre := c.patternParamBindings(n); len(pre) > 0 {
 		out = append(pre, out...)
 	}
 	return out
+}
+
+// defaultParamInits lowers the initializer each defaulted parameter carries:
+// `generate(seed = new Uint8Array(32))` evaluates that initializer at entry, on
+// the invocations that pass nothing for the slot, so it is code the function
+// runs and belongs in the graph — the same nodes it would have lowered to had
+// the author written the `if (seed === undefined) seed = new Uint8Array(32);`
+// the signature abbreviates. Without it the initializer reaches no node at all,
+// and a binding for the signature's call has nothing to attach to.
+//
+// The assignment sits behind a guard so the parameter KEEPS the value a caller
+// does pass: the branch merge yields a value that is either the argument or the
+// initializer, never the initializer alone. A destructuring pattern carrying a
+// default (`{a, b} = {}`) names no single slot to bind, so it is left to
+// patternParamBindings.
+func (c *jsConv) defaultParamInits(fn *tree_sitter.Node) []nir.Stmt {
+	params := c.paramsFieldOf(fn)
+	if params == nil || c.kind(params) == "identifier" {
+		return nil
+	}
+	var out []nir.Stmt
+	for _, ch := range c.namedChildren(params) {
+		pat, init := c.paramDefault(ch)
+		if init == nil || pat == nil || c.kind(pat) != "identifier" {
+			continue
+		}
+		name := c.text(pat)
+		L := c.loc(init)
+		out = append(out, nir.If{
+			Cond: nir.BinOp{Op: "==", Left: nir.Name{ID: name, Loc: L}, Right: nir.Const{Value: "undefined", Loc: L}, Loc: L},
+			Then: []nir.Stmt{nir.Assign{Targets: []string{name}, Value: c.expr(init), Loc: L}},
+			Loc:  L,
+		})
+	}
+	return out
+}
+
+// paramDefault returns the binding pattern and the initializer of a parameter
+// that carries a default value. JavaScript spells the form `assignment_pattern`
+// (left/right); TypeScript wraps it in `required_parameter`/`optional_parameter`
+// (pattern/value). The initializer is nil when the parameter has no default.
+func (c *jsConv) paramDefault(ch *tree_sitter.Node) (*tree_sitter.Node, *tree_sitter.Node) {
+	switch c.kind(ch) {
+	case "assignment_pattern":
+		return c.field(ch, "left"), c.field(ch, "right")
+	case "required_parameter", "optional_parameter":
+		return c.field(ch, "pattern"), c.field(ch, "value")
+	}
+	return nil, nil
 }
 
 // patternParamBindings lowers the names a destructuring parameter introduces
