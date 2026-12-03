@@ -1988,6 +1988,36 @@ binding indexOrigin {
 	}
 }
 
+// An augmented assignment has to be nameable separately from a plain one,
+// because the operator is the whole difference: `fillPool((size -= 0))`
+// collapses the count to one numeric read where `fillPool(size)` hands the
+// caller's value on as it arrived, and nothing on the taint path separates the
+// two. The family carries target, operator and value in one token, so a
+// predicate can name any of the three by substring -- and `augassign:` can
+// never answer for the plain `assign:` family or vice versa.
+func TestV2PresenceNodeAugAssignContextField(t *testing.T) {
+	sets, err := compileV2BindingsForTest(`
+module bindings.javascript.native;
+binding uncoercedDraw {
+  query pattern presenceNode where node.scope == "function" and node.context.language == "javascript" and node.context.callPath contains "crypto.randomFillSync" and not (node.context.augAssign contains "-=0") and not (node.context.augAssign contains "|=0")
+  emit issue code.PoolCountUncoercedReview at node
+}
+`)
+	if err != nil {
+		t.Fatalf("parser.ParseV2Definitions: %v", err)
+	}
+	flag := sets[0].Mappings[0].Flag
+	if flag.Scope != "function" || len(flag.Predicates) != 4 {
+		t.Fatalf("flag predicates wrong: %+v", flag)
+	}
+	if got := flag.Predicates[2]; got.Property != "tokens" || got.Op != "contains" || !got.Negative || got.Values[0] != "augassign:-=0" {
+		t.Fatalf("augAssign predicate wrong: %+v", got)
+	}
+	if got := flag.Predicates[3]; got.Property != "tokens" || got.Op != "contains" || !got.Negative || got.Values[0] != "augassign:|=0" {
+		t.Fatalf("second augAssign predicate wrong: %+v", got)
+	}
+}
+
 // A binding has to be able to require that the sibling helper a function
 // delegates to is the one performing the check or the escape, which is what
 // the frontend's one-hop `callee:` facts carry.

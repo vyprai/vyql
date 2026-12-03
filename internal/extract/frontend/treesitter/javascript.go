@@ -1226,6 +1226,21 @@ func (c *jsConv) jsStructuredContextTokens(root *tree_sitter.Node) []string {
 					}
 				}
 			}
+		case "augmented_assignment_expression":
+			// A distinct node kind from a plain assignment, so the arm above
+			// never sees one, and the operator it carries is the one fact the
+			// kind adds: `fillPool((size -= 0))` collapses a caller-controlled
+			// count to a single numeric read where `fillPool(size)` hands the
+			// value on as it arrived. Recorded in its own family with the
+			// operator verbatim -- which spellings are a reduction worth
+			// naming is a judgement for definitions, not for the frontend.
+			left, right := c.field(n, "left"), c.field(n, "right")
+			op := c.text(c.field(n, "operator"))
+			if lhs := c.jsContextPath(left); lhs != "" && op != "" {
+				if rhs := jsContextValue(c.text(right)); rhs != "" {
+					add("augassign:" + lhs + op + rhs)
+				}
+			}
 		case "array":
 			for _, tok := range c.jsGitCloneArgvTokens(n) {
 				add(tok)

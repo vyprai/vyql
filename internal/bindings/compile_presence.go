@@ -527,6 +527,13 @@ func v2PresenceValuePrefix(field string) string {
 		return "binary_shape:"
 	case "assign":
 		return "assign:"
+	// An augmented assignment's own family: target, operator and value as the
+	// code spells them (`augassign:size-=0`). Kept apart from `assign:` so a
+	// compound write can neither satisfy nor fail a predicate over plain
+	// assignments, and so the operator -- the one fact the augmented kind adds
+	// -- stays in the value a definition names.
+	case "augAssign":
+		return "augassign:"
 	case "assignShape":
 		return "assign_shape:"
 	case "assignOpShape":
