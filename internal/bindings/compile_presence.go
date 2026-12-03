@@ -731,6 +731,14 @@ func v2PresenceValuePrefix(field string) string {
 		return "gate_subcommand:"
 	case "gateOmission":
 		return "gate_omission:"
+	// A condition that had already held when a call was reached: an `&&`
+	// operand to its left, or the condition of the `if` whose consequence arm
+	// the call sits in. The callee and its guard ride one token
+	// (`call_guard:canReadFrom=!name.equals(other)`), so a predicate about a
+	// call the function makes unconditionally cannot be answered by a guarded
+	// one.
+	case "callGuard":
+		return "call_guard:"
 	case "instanceFieldInit":
 		return "instance_field_init:"
 	case "staticFieldInit":
