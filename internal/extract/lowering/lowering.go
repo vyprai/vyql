@@ -7262,6 +7262,20 @@ func (l *lowerer) resolveTargets(callee nir.Expr, sc *scope) ([]*funcInfo, bool)
 		// the call is unresolved and the conservative arg→result edge over-taints the result.
 		if l.curClass != "" {
 			if f := l.funcQual[l.curModule+"::"+l.curClass+"."+nm]; f != nil {
+				// An ABSTRACT declaration has no body for the arguments to run through: they
+				// were binding into a bodyless declaration's parameters, where nothing reads
+				// them. What runs is an overriding body — the same family dispatch
+				// resolveOnType gives a receiver typed to this class, reported reach-only for
+				// the same reason it is there (the overrides' param and return nodes are
+				// shared across call sites). With no override in the scan, stay unresolved so
+				// the call keeps the conservative arg→result edge a bodyless declaration
+				// cannot replace.
+				if f.abstract {
+					if derived := l.resolveDerivedMethods(l.curClass, nm); len(derived) > 0 {
+						return derived, true
+					}
+					return nil, false
+				}
 				return []*funcInfo{f}, false
 			}
 		}
@@ -7334,6 +7348,24 @@ func (l *lowerer) resolveTargets(callee nir.Expr, sc *scope) ([]*funcInfo, bool)
 					if ft := l.classFields[mod+"::"+typ][qual.Attr]; ft != "" {
 						if cm, ok := l.classModule(ft, imports); ok {
 							if targets, reachOnly, settled := l.resolveOnType([2]string{cm, ft}, c.Attr); settled {
+								return targets, reachOnly
+							}
+						}
+					}
+				}
+				// `Class.FIELD.method()` — the receiver roots at a CLASS NAME and reads one
+				// of that class's own declared fields: the singleton idiom
+				// (`HttpArtifactFetcher.INSTANCE.fetch(u)`). The field's declared type is
+				// the class's own statement of what the receiver holds (classFields, the
+				// same table the struct-field route above reads), so this is a declaration
+				// the scan owns rather than a guess — which matters because the root is
+				// neither a local the scope types nor the implicit receiver, so every other
+				// route on a member receiver, including the project-value guess below,
+				// refuses a class name by construction.
+				if cm, ok := l.classModule(root.ID, imports); ok {
+					if ft := l.classFields[cm+"::"+root.ID][qual.Attr]; ft != "" {
+						if fmod, ok := l.classModule(ft, imports); ok {
+							if targets, reachOnly, settled := l.resolveOnType([2]string{fmod, ft}, c.Attr); settled {
 								return targets, reachOnly
 							}
 						}
