@@ -143,6 +143,51 @@ let sizedDraw = (bytes = 16) => {
 	}
 }
 
+// TypeScript shares the grammar's augmented_assignment_expression, so the same
+// walker records the same token for a typed draw.
+func TestTypeScriptAugmentedAssignmentContextToken(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "draw.ts")
+	if err := os.WriteFile(path, []byte(`
+let pool: Buffer, poolOffset: number
+let fillPool = (bytes: number): void => {
+  poolOffset += bytes
+}
+let nanoid = (size: number = 21): string => {
+  fillPool((size -= 0))
+  return pool.subarray(poolOffset - size, poolOffset).toString('utf8')
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prog, err := treesitter.ExtractJavaScript([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodes {
+		if n.Type != "code.Call" || n.Prop("callee_path") != "analysis.function.context" {
+			continue
+		}
+		tokens := n.Prop("str_args")
+		if strings.Contains(tokens, "name=nanoid") {
+			if !strings.Contains(tokens, "augassign:size-=0") {
+				t.Fatalf("typescript nanoid context missing augassign:size-=0; tokens=%q", tokens)
+			}
+			return
+		}
+	}
+	t.Fatalf("typescript nanoid function context missing; nodes=%#v", nodes)
+}
+
 // jsContextFunctionNames reads the name a function context was collected for
 // from its leading lang/name token (`lang=javascript\x00name=nanoid`).
 func jsContextFunctionNames(tokens string) (string, bool) {
