@@ -1,6 +1,14 @@
 module github.com/vyprai/vyql
 
-go 1.26.11
+go 1.26.6
+
+// The go directive is the floor a toolchain has to clear to build the module,
+// and the toolchain line is the one to select when nothing pins one. The
+// standard-library advisory fixes govulncheck is held to live in the toolchain
+// rather than in the directive, so 1.26.11 rides the toolchain line: CI gets a
+// Go the advisories are fixed in, and an older toolchain that cannot download
+// another still builds the module.
+toolchain go1.26.11
 
 // A published version cannot be removed from the module proxy, only retracted:
 // proxy.golang.org has it cached and sum.golang.org has recorded its hash, both
