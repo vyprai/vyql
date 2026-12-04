@@ -1942,6 +1942,31 @@ binding fallbackGateOmitsSubcommand {
 	}
 }
 
+// A call's guard reaches a rule through one context field, and the callee rides
+// inside the value with the guard, so a predicate about a consult the function
+// makes unconditionally cannot be answered by a guarded one -- and a guard on
+// one callee cannot answer for a guard on another.
+func TestV2PresenceNodeCallGuardContextField(t *testing.T) {
+	sets, err := compileV2BindingsForTest(`
+module bindings.java.native;
+binding guardedConsult {
+  query pattern presenceNode where node.scope == "function" and node.context.callGuard contains "canReadFrom=!expandedProject.equals(project)"
+  emit issue code.AuthzReview at node
+}
+`)
+	if err != nil {
+		t.Fatalf("parser.ParseV2Definitions: %v", err)
+	}
+	flag := sets[0].Mappings[0].Flag
+	if flag.Scope != "function" || len(flag.Predicates) != 1 {
+		t.Fatalf("flag predicates wrong: %+v", flag)
+	}
+	got := flag.Predicates[0]
+	if got.Property != "tokens" || got.Op != "contains" || got.Values[0] != "call_guard:canReadFrom=!expandedProject.equals(project)" {
+		t.Fatalf("call_guard predicate wrong: got %+v", got)
+	}
+}
+
 // The C/C++ index observation reports the bound its guard was credited from,
 // which side of the access that comparison stands on, and the field access a
 // locally held index was computed from. A rule separating a guarded access
