@@ -89,21 +89,25 @@ type lowerer struct {
 	storeErr error
 	modCtr   map[string]int // per-module node-id counter (stable, module-local ids)
 
-	funcQual       map[string]*funcInfo         // "modkey::qual" -> info (last declaration wins)
-	funcOverloads  map[string][]*funcInfo       // "modkey::qual" -> EVERY declaration, in source order
-	funcShort      map[string][]*funcInfo       // short name -> infos
-	globalTypes    map[string]string            // "modkey::global" -> declared type name
-	classQual      map[string]bool              // "modkey::Class"
-	classDefs      map[string]map[string]bool   // bare class name -> SET of modules that define it
-	classExported  map[string]bool              // "modkey::Class" -> declared part of the public API surface
-	classFields    map[string]map[string]string // "modkey::Class" -> field -> declared class type
-	importTables   map[string]map[string]importEntry
-	aliasTables    map[string]map[string]calleeAlias // module key -> name bound by a declaration to a callable
-	moduleTech     map[string]string
-	moduleGlobals  map[string]map[string]string // JS/TS module-level binding name -> stable slot node
-	classStatics   map[string]string            // "Class::$prop" -> the one node standing for that static property
-	staticDeclMemo map[string]string            // memoized "class-as-written\x00$prop" -> declaring class
-	ivarSlots      map[string]string            // "Class\x1f@ivar" -> the one node standing for that Ruby instance variable
+	funcQual      map[string]*funcInfo         // "modkey::qual" -> info (last declaration wins)
+	funcOverloads map[string][]*funcInfo       // "modkey::qual" -> EVERY declaration, in source order
+	funcShort     map[string][]*funcInfo       // short name -> infos
+	globalTypes   map[string]string            // "modkey::global" -> declared type name
+	classQual     map[string]bool              // "modkey::Class"
+	classDefs     map[string]map[string]bool   // bare class name -> SET of modules that define it
+	classExported map[string]bool              // "modkey::Class" -> declared part of the public API surface
+	classFields   map[string]map[string]string // "modkey::Class" -> field -> declared class type
+	importTables  map[string]map[string]importEntry
+	aliasTables   map[string]map[string]calleeAlias // module key -> name bound by a declaration to a callable
+	moduleTech    map[string]string
+	moduleGlobals map[string]map[string]string // JS/TS module-level binding name -> stable slot node
+	// globalPkgRoots holds the package a module's own top-level variable was built from
+	// ("ns\x1fname" -> package root), so a call on that variable is attributed to the package
+	// its import came from (see receiver_global_package.go).
+	globalPkgRoots map[string]string
+	classStatics   map[string]string // "Class::$prop" -> the one node standing for that static property
+	staticDeclMemo map[string]string // memoized "class-as-written\x00$prop" -> declaring class
+	ivarSlots      map[string]string // "Class\x1f@ivar" -> the one node standing for that Ruby instance variable
 
 	// mutGlobals holds the module-level variables the module currently being lowered assigns
 	// from inside one of its own function bodies. Rebuilt per module by lowerModuleBody.
@@ -3311,6 +3315,7 @@ func newLowerer(prog nir.Program, resolveImports bool, ctorTypes map[string]stri
 		aliasTables:      map[string]map[string]calleeAlias{},
 		moduleTech:       map[string]string{},
 		moduleGlobals:    map[string]map[string]string{},
+		globalPkgRoots:   map[string]string{},
 		classStatics:     map[string]string{},
 		staticDeclMemo:   map[string]string{},
 		ivarSlots:        map[string]string{},
@@ -3690,6 +3695,7 @@ func (l *lowerer) run() error {
 // derived from another file would go stale with nothing to invalidate it.
 func (l *lowerer) lowerModuleBody(body nir.Module) {
 	l.mutGlobals = l.moduleMutatedGlobals(body.Body)
+	l.collectGlobalPackageRoots(body)
 	l.block(body.Body, l.moduleScope(body))
 	l.emitRecursionCycles()
 }
@@ -6155,6 +6161,11 @@ func (l *lowerer) evalCall(call nir.Call, sc *scope) string {
 	// require the call to be on P rather than on any receiver sharing the
 	// method name.
 	recvPackage := resolveReceiverPackage(calleePath, l.importTables[l.curModule])
+	if recvPackage == "" {
+		// the import table cannot see through a variable, and a module-level variable built
+		// from an import still speaks for that import's package (see receiver_global_package.go)
+		recvPackage = l.receiverGlobalPackage(calleePath)
+	}
 	if recvPackage != "" {
 		propCount++
 	}

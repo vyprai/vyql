@@ -102,3 +102,29 @@ def handler(request):
 		t.Fatalf("a receiver rooted at an imported symbol routed a library call through a project body")
 	}
 }
+
+// A from-import's symbol builds a module-level variable, and every call through that
+// variable speaks for the symbol's package. `fernet` is the module's own variable, not
+// an import — before the lowerer read what built it, `fernet.decrypt` carried no
+// package at all, and a binding gated on a package treats a call of no package as one
+// it cannot rule out, which is how `decrypt` came to be labelled as another package's
+// deserialization.
+func TestPythonFromImportedSymbolStampsItsGlobalsCallsPackage(t *testing.T) {
+	g := pyFilesLower(t, map[string]string{
+		"handler.py": `
+from cryptography.fernet import Fernet
+
+fernet = Fernet(key)
+
+def handler(request):
+    fernet.decrypt(request.body)
+`,
+	})
+	call, ok, err := g.GetNode(pyOneNode(t, g, "code.Call", "callee_path", "fernet.decrypt"))
+	if err != nil || !ok {
+		t.Fatalf("the fernet.decrypt call disappeared from the graph")
+	}
+	if got := call.Prop("recv_package"); got != "cryptography" {
+		t.Fatalf("fernet.decrypt carries recv_package=%q, want %q: a module-level variable built from a from-imported symbol does not speak for that import's package", got, "cryptography")
+	}
+}
