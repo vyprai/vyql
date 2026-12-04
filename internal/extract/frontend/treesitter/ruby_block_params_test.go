@@ -51,6 +51,34 @@ func TestRubyDestructuredBlockParamKeepsTheFlatParameterBound(t *testing.T) {
 	}
 }
 
+// The brace spelling of the same block lowers through `block`/`block_body` rather than
+// `do_block`/`body_statement`, and it is the one `inject` is usually written with, so the
+// inner names have to bind there too.
+func TestRubyDestructuredBraceBlockParamCarriesTaintFromTheIteratedCollection(t *testing.T) {
+	src := `class Chainable
+  def apply(operations)
+    operations.inject(self) { |builder, (name, argument)|
+      builder.public_send(name, argument)
+    }
+  end
+end
+`
+	g := lowerRuby(t, src, "brace.rb")
+	reachable, err := usg.BFS(g, rubyNodeID(t, g, "code.Param", "name", "operations", "func", "apply"), "FLOWS", 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := rubyArgsAt(t, g, "brace.rb:4")
+	if len(args) < 2 {
+		t.Fatalf("expected the dispatch's name and argument on brace.rb:4, found %d args", len(args))
+	}
+	for _, id := range args {
+		if !reachable[id] {
+			t.Fatalf("an argument a destructured brace-block parameter bound was not reached by taint from the iterated collection: %s", id)
+		}
+	}
+}
+
 // A destructured parameter may nest (`|a, (b, (c, d))|` is `parameters` all the way
 // down), and every inner name is a name the block binds.
 func TestRubyNestedDestructuredBlockParamsAllBind(t *testing.T) {
