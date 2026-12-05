@@ -103,6 +103,33 @@ def handler(request):
 	}
 }
 
+// The other spelling of the same shadowing: not the module's segment but the imported
+// symbol itself, reused as a local's name. Python binds the function's assignment over
+// the module-level import for the whole function, so `audit` below is a Profile this
+// handler built. The import table was consulted ahead of the scope, so the shadowed
+// spelling still named a library, `audit.profile.update` was refused as a project
+// value, and the unique-method-name fallback left the call unresolved — the same
+// handler-to-service boundary the module-segment form breaks.
+func TestPythonLocalShadowingAnImportedSymbolIsAProjectValue(t *testing.T) {
+	g := pyFilesLower(t, map[string]string{
+		"services/user.py": `
+class Profile:
+    def update(self, value):
+        store(value)
+`,
+		"handler.py": `
+from services.helpers import audit
+
+def handler(request):
+    audit = Profile()
+    audit.profile.update(request.GET["bio"])
+`,
+	})
+	if !pyParamReachesParam(t, g, "request", "value") {
+		t.Fatalf("the request did not reach Profile.update: the local `audit` was read as the import of services.helpers")
+	}
+}
+
 // A from-import's symbol builds a module-level variable, and every call through that
 // variable speaks for the symbol's package. `fernet` is the module's own variable, not
 // an import — before the lowerer read what built it, `fernet.decrypt` carried no

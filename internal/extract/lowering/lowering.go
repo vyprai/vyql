@@ -7572,6 +7572,13 @@ func (l *lowerer) computeOverrideFamily(attr string) []*funcInfo {
 // value this project owns — the enclosing method's `this`, or a local or parameter the
 // scope holds. `$this->model`, `$conn->handle` and `$rows[0]->row` all qualify; `pkg.Cfg`
 // and a bare unknown global do not, because what they name is declared elsewhere.
+//
+// The scope is consulted before the import table, because a binding the scope holds is
+// the language's own answer to which of the two the name means: a function's assignment
+// or parameter shadows a module-level import for the whole function (`from helpers
+// import audit` then `audit = Profile()`), and a package-level declaration shadows a
+// Go import the same way. Reading the table first made the shadowed spelling name a
+// library, which is how a handler-to-service call through that local stopped resolving.
 func (l *lowerer) receiverRootIsProjectValue(e nir.Expr, sc *scope, imports map[string]importEntry) bool {
 	for {
 		switch v := e.(type) {
@@ -7582,11 +7589,11 @@ func (l *lowerer) receiverRootIsProjectValue(e nir.Expr, sc *scope, imports map[
 		case nir.Index:
 			e = v.Base
 		case nir.Name:
-			if _, isImport := imports[v.ID]; isImport {
-				return false
-			}
 			if sc.node[v.ID] != "" { // a local or parameter holds it
 				return true
+			}
+			if _, isImport := imports[v.ID]; isImport {
+				return false
 			}
 			// the implicit receiver, in the spellings `eval` maps onto the stable self node:
 			// a scan's merged Program drops the per-language SelfName (see the FuncDef arm),
