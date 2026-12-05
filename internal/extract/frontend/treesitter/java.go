@@ -221,6 +221,7 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 		contextTokens = append(contextTokens, c.jvModifierTokens(n, "function_modifier:")...)
 		contextTokens = append(contextTokens, c.jvSensitiveMetadataExportTokens(n)...)
 		contextTokens = append(contextTokens, c.jvFunctionTokens(name, n, params, paramTypes)...)
+		contextTokens = append(contextTokens, c.jvCallGuardTokens(n)...)
 		return []nir.Stmt{nir.FuncDef{Name: name, Params: params, ParamTypes: paramTypes, Body: body, Loc: L,
 			ContextTokens: contextTokens,
 			ParamEntries:  c.jvParamEntries(name, params, paramTypes, tokens, c.jvParamAnnotationTokens(paramsNode)), Exported: c.javaPublic(n)}}
@@ -862,6 +863,138 @@ func javaContainsWord(s, word string) bool {
 
 func javaIdentRune(r rune) bool {
 	return r == '_' || r == '$' || (r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')
+}
+
+// maxJavaCallGuardTokens bounds the guard facts one function context carries.
+// Each guarded call contributes one token per condition ahead of it, so a
+// function built out of nested conditionals could otherwise spend the whole
+// budget restating the same few guards. A budget of its own, so these never
+// displace the tokens jvFunctionTokens already collects.
+const maxJavaCallGuardTokens = 64
+
+// jvCallGuardTokens states which conditions had already held when each call in
+// the function was reached, as `call_guard:<callee>=<guard>`. One relation,
+// two spellings:
+//
+//   - an `&&` operand other than the first is evaluated only when every operand
+//     to its left was true (Java short-circuits), so each of those operands
+//     guards every call it makes -- its own, and any made to reach it;
+//   - the consequence arm of an `if` runs only when its condition was true, so
+//     that condition guards every call in the arm.
+//
+// jvFunctionTokens flattens both to scope-level text: `canReadFrom` and
+// `expandedProject.equals(project)` both appear, with nothing saying the first
+// is reached only under the second. A permission consult that is skipped for
+// one naming form of its target is then indistinguishable from one made
+// unconditionally. The guard is stated, not judged -- whether a guarded call
+// should have been unconditional is a rule's decision.
+//
+// Only conditions that HELD are recorded. The alternative arm of an `if` and
+// the operands of an `||` chain are reached when their condition failed, and
+// recording that under this token would misreport it. Bodies that run at their
+// own time -- a lambda's, a local or anonymous class's members -- are not
+// walked, because their calls do not run where the guard sits.
+func (c *jvConv) jvCallGuardTokens(fn *tree_sitter.Node) []string {
+	seen := map[string]bool{}
+	var out []string
+	emit := func(callee, guard string) {
+		if callee == "" || guard == "" || len(out) >= maxJavaCallGuardTokens {
+			return
+		}
+		key := callee + "\x00" + guard
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, "call_guard:"+callee+"="+guard)
+	}
+	calleePath := func(n *tree_sitter.Node) string {
+		switch c.kind(n) {
+		case "method_invocation":
+			return c.dotted(n)
+		case "object_creation_expression":
+			return c.dotted(c.field(n, "type"))
+		}
+		return ""
+	}
+	var walk func(n *tree_sitter.Node, guards []string)
+	walk = func(n *tree_sitter.Node, guards []string) {
+		if n == nil || len(out) >= maxJavaCallGuardTokens {
+			return
+		}
+		switch c.kind(n) {
+		case "lambda_expression", "class_declaration", "interface_declaration",
+			"enum_declaration", "record_declaration", "enum_constant":
+			return
+		case "if_statement":
+			cond := c.field(n, "condition")
+			walk(cond, guards)
+			if arm := c.field(n, "consequence"); arm != nil {
+				// the arm runs only when the condition held; the alternative runs
+				// only when it failed, so it keeps the guards it inherited.
+				if text := javaExprToken(c.text(cond)); text != "" {
+					walk(arm, append(append([]string{}, guards...), text))
+				} else {
+					walk(arm, guards)
+				}
+			}
+			walk(c.field(n, "alternative"), guards)
+			return
+		}
+		if ops := c.jvAndOperands(n); ops != nil {
+			for i, op := range ops {
+				if op == nil {
+					continue
+				}
+				next := make([]string, 0, len(guards)+i)
+				next = append(next, guards...)
+				for _, held := range ops[:i] {
+					if text := javaExprToken(c.text(held)); text != "" {
+						next = append(next, text)
+					}
+				}
+				walk(op, next)
+			}
+			return
+		}
+		if callee := calleePath(n); callee != "" && callee != "?" {
+			for _, guard := range guards {
+				emit(callee, guard)
+			}
+		}
+		for _, ch := range c.namedChildren(n) {
+			// a class_body in expression position is the body of an anonymous
+			// class (`new T() { ... }`); its members run at their own time
+			if c.kind(ch) == "class_body" {
+				continue
+			}
+			walk(ch, guards)
+		}
+	}
+	walk(fn, nil)
+	return out
+}
+
+// jvAndOperands flattens one `&&` chain into its operands, left to right -- the
+// order Java evaluates them in. `&&` is left-associative, so a chain nests
+// leftward and flattening by the same operator recovers that order; anything
+// else (a parenthesised `||`, a comparison) stays one operand.
+func (c *jvConv) jvAndOperands(n *tree_sitter.Node) []*tree_sitter.Node {
+	if n == nil || c.kind(n) != "binary_expression" || c.javaOp(n) != "&&" {
+		return nil
+	}
+	var ops []*tree_sitter.Node
+	if left := c.field(n, "left"); left != nil {
+		if sub := c.jvAndOperands(left); sub != nil {
+			ops = append(ops, sub...)
+		} else {
+			ops = append(ops, left)
+		}
+	}
+	if right := c.field(n, "right"); right != nil {
+		ops = append(ops, right)
+	}
+	return ops
 }
 
 func (c *jvConv) jvFunctionTokens(name string, n *tree_sitter.Node, params []string, paramTypes map[string]string) []string {
