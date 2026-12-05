@@ -1147,7 +1147,12 @@ func (c *jsConv) jsModuleContext(root *tree_sitter.Node) []nir.Stmt {
 	}}}
 }
 
-func (c *jsConv) jsStructuredContextTokens(root *tree_sitter.Node) []string {
+// jsStructuredContextTokens walks root for the structured facts a binding can
+// name through node.context.*. The extra roots are walked for the same facts
+// but do not re-run the whole-text heuristics below, which read one function's
+// prose and are anchored on root: jsFunctionContext passes a signature's
+// default-parameter initializers there, and those are expressions, not prose.
+func (c *jsConv) jsStructuredContextTokens(root *tree_sitter.Node, extra ...*tree_sitter.Node) []string {
 	seen := map[string]bool{}
 	secretConfigVars := c.jsSecretConfigObjectVars(root)
 	var out []string
@@ -1327,6 +1332,9 @@ func (c *jsConv) jsStructuredContextTokens(root *tree_sitter.Node) []string {
 		}
 	}
 	walk(root)
+	for _, n := range extra {
+		walk(n)
+	}
 	return out
 }
 
@@ -4431,9 +4439,32 @@ func (c *jsConv) jsFunctionContext(name string, n *tree_sitter.Node) []string {
 		bodyText,
 		strings.Join(strings.Fields(bodyText), ""),
 	}
-	tokens = append(tokens, c.jsStructuredContextTokens(body)...)
+	tokens = append(tokens, c.jsStructuredContextTokens(body, c.defaultParamInitNodes(n)...)...)
 	tokens = append(tokens, c.jsDelegatedContextTokens(name, c.funcParams(n), body)...)
 	return tokens
+}
+
+// defaultParamInitNodes returns the initializer expression each defaulted
+// parameter carries. jsFunctionContext reads the body alone by construction,
+// and a signature's initializer is code the function runs on entry — the same
+// code defaultParamInits lowers into its graph — so a binding naming what the
+// function calls has to see it. The nodes are the initializer expressions
+// themselves, never the parameter's pattern: a defaulted parameter is not a
+// call the function makes, and reading it as one would let a binding mistake
+// the signature's shape for its behaviour.
+func (c *jsConv) defaultParamInitNodes(fn *tree_sitter.Node) []*tree_sitter.Node {
+	params := c.paramsFieldOf(fn)
+	if params == nil || c.kind(params) == "identifier" {
+		return nil
+	}
+	var out []*tree_sitter.Node
+	for _, ch := range c.namedChildren(params) {
+		_, init := c.paramDefault(ch)
+		if init != nil {
+			out = append(out, init)
+		}
+	}
+	return out
 }
 
 // jsFuncBodyNode returns the node a function's facts are collected from: the

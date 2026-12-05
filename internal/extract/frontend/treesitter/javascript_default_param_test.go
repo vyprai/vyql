@@ -3,6 +3,7 @@ package treesitter_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/vyprai/vyql/internal/extract/frontend/treesitter"
@@ -112,6 +113,60 @@ export function pat(first = new Uint8Array(16), {a, b} = {a: 1, b: 2}) {
 	}
 	if lowered != 1 {
 		t.Fatalf("the destructuring parameter's own binding was disturbed; body=%#v", fn.Body)
+	}
+}
+
+// The function's context carries the initializer too, not just the body: a
+// binding scoped to the function reads node.context.callPath to name what the
+// function constructs, and the signature's construction is one of those. A
+// context built from the body alone leaves the vulnerable signature
+// indistinguishable from one whose parameter arrives already-made.
+func TestDefaultParameterInitializerReachesTheFunctionsContext(t *testing.T) {
+	got := functionContextTokens(t, "run", "core.js", defaultParamSrc)
+	for _, want := range []string{"call_path:Uint8Array", "call:Uint8Array"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("the default parameter's initializer is missing from the function context (%q absent); tokens=%q", want, got)
+		}
+	}
+
+	got = functionContextTokens(t, "generate", "identity.ts", defaultParamTSSrc)
+	if !strings.Contains(got, "call_path:Uint8Array") {
+		t.Fatalf("the TypeScript default parameter's initializer is missing from the function context; tokens=%q", got)
+	}
+}
+
+// Only the initializer reaches the context, not the parameter's plain name: a
+// defaulted parameter is not a call the function makes, and reading it as one
+// would let a binding mistake the signature's shape for its behaviour.
+func TestDefaultParameterInitializerAddsNoBodylessContextNoise(t *testing.T) {
+	got := functionContextTokens(t, "plain", "plain.js", `
+export function plain(untouched = fallback()) {
+  return 1
+}
+`)
+	if !strings.Contains(got, "call_path:fallback") {
+		t.Fatalf("the initializer's call is missing from the function context; tokens=%q", got)
+	}
+	if strings.Contains(got, "untouched") {
+		t.Fatalf("the defaulted parameter's own name reached the function context; tokens=%q", got)
+	}
+	// A function with no defaulted parameter keeps exactly the context it had:
+	// the initializer route must not widen what the body alone reports.
+	withDefault := functionContextTokens(t, "withDefault", "wd.js", `
+export function withDefault(a = new Uint8Array(32)) {
+  return consume(a)
+}
+`)
+	withoutDefault := functionContextTokens(t, "withoutDefault", "wd.js", `
+export function withoutDefault(a) {
+  return consume(a)
+}
+`)
+	if withDefault == withoutDefault {
+		t.Fatalf("a defaulted parameter changed nothing in the function context; tokens=%q", withDefault)
+	}
+	if !strings.Contains(withoutDefault, "call_path:consume") {
+		t.Fatalf("the body's own call is missing from the function context; tokens=%q", withoutDefault)
 	}
 }
 
