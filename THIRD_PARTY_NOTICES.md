@@ -85,6 +85,7 @@ file is build and test input; it is not loaded at scan time.
 | github.com/tree-sitter/tree-sitter-typescript/bindings/go | MIT |
 | go.opentelemetry.io/auto/sdk | Apache-2.0 |
 | go.opentelemetry.io/otel | Apache-2.0 |
+| go.opentelemetry.io/otel/log | Apache-2.0 |
 | go.opentelemetry.io/otel/metric | Apache-2.0 |
 | go.opentelemetry.io/otel/trace | Apache-2.0 |
 | golang.org/x/sys/unix | BSD-3-Clause |

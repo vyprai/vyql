@@ -63,6 +63,12 @@ type lowerer struct {
 	// See receiver_field_type.go.
 	fieldCtorWrites []fieldCtorWrite
 	fieldCtorTypes  map[string]string
+	// ctorParamFields holds, per class, the constructor parameters the constructor stores
+	// into a this.<field> ("modkey::Class" -> pairs), and ctorFieldArgs the per-(class,
+	// field) node the construction sites and the this.<field>(...) dispatches are joined
+	// on ("modkey::Class\x1ffield" -> node id). See ctor_param_field.go.
+	ctorParamFields map[string][]ctorParamField
+	ctorFieldArgs   map[string]string
 	// globalCtorTypes holds the one constructor type each module-level variable's writes
 	// agree on ("ns\x1fname" -> type, or globalCtorConflict when they do not agree), for the
 	// languages whose module globals resolve to a slot node rather than to the construction
@@ -83,20 +89,25 @@ type lowerer struct {
 	storeErr error
 	modCtr   map[string]int // per-module node-id counter (stable, module-local ids)
 
-	funcQual       map[string]*funcInfo         // "modkey::qual" -> info (last declaration wins)
-	funcOverloads  map[string][]*funcInfo       // "modkey::qual" -> EVERY declaration, in source order
-	funcShort      map[string][]*funcInfo       // short name -> infos
-	globalTypes    map[string]string            // "modkey::global" -> declared type name
-	classQual      map[string]bool              // "modkey::Class"
-	classDefs      map[string]map[string]bool   // bare class name -> SET of modules that define it
-	classExported  map[string]bool              // "modkey::Class" -> declared part of the public API surface
-	classFields    map[string]map[string]string // "modkey::Class" -> field -> declared class type
-	importTables   map[string]map[string]importEntry
-	aliasTables    map[string]map[string]calleeAlias // module key -> name bound by a declaration to a callable
-	moduleTech     map[string]string
-	moduleGlobals  map[string]map[string]string // JS/TS module-level binding name -> stable slot node
-	classStatics   map[string]string            // "Class::$prop" -> the one node standing for that static property
-	staticDeclMemo map[string]string            // memoized "class-as-written\x00$prop" -> declaring class
+	funcQual      map[string]*funcInfo         // "modkey::qual" -> info (last declaration wins)
+	funcOverloads map[string][]*funcInfo       // "modkey::qual" -> EVERY declaration, in source order
+	funcShort     map[string][]*funcInfo       // short name -> infos
+	globalTypes   map[string]string            // "modkey::global" -> declared type name
+	classQual     map[string]bool              // "modkey::Class"
+	classDefs     map[string]map[string]bool   // bare class name -> SET of modules that define it
+	classExported map[string]bool              // "modkey::Class" -> declared part of the public API surface
+	classFields   map[string]map[string]string // "modkey::Class" -> field -> declared class type
+	importTables  map[string]map[string]importEntry
+	aliasTables   map[string]map[string]calleeAlias // module key -> name bound by a declaration to a callable
+	moduleTech    map[string]string
+	moduleGlobals map[string]map[string]string // JS/TS module-level binding name -> stable slot node
+	// globalPkgRoots holds the package a module's own top-level variable was built from
+	// ("ns\x1fname" -> package root), so a call on that variable is attributed to the package
+	// its import came from (see receiver_global_package.go).
+	globalPkgRoots map[string]string
+	classStatics   map[string]string // "Class::$prop" -> the one node standing for that static property
+	staticDeclMemo map[string]string // memoized "class-as-written\x00$prop" -> declaring class
+	ivarSlots      map[string]string // "Class\x1f@ivar" -> the one node standing for that Ruby instance variable
 
 	// mutGlobals holds the module-level variables the module currently being lowered assigns
 	// from inside one of its own function bodies. Rebuilt per module by lowerModuleBody.
@@ -117,6 +128,10 @@ type lowerer struct {
 	addrTaken        map[string]bool            // short names referenced as a VALUE anywhere (candidate dynamic-callback targets)
 	addrTakenReady   bool                       // true once addrTaken has been collected for the whole program
 	lexSrc           map[string]string          // lexical-binding slot -> the binding it was promoted from (see ensureLexicalBinding)
+	// memberHooks is the lazily-built index of the class members a framework invokes, keyed
+	// "modkey::Class" (see parameterMemberAnalysisEvents). nil means not built yet; a non-nil
+	// empty map means built and empty.
+	memberHooks map[string][]paramMemberHook
 
 	curModule     string   // resolution key (may be "" for languages with a flat namespace, e.g. PHP)
 	curNS         string   // per-FILE node-id namespace (unique even when curModule is "") — see ModuleNS
@@ -232,6 +247,20 @@ type lowerer struct {
 	// node ids, so a higher-order call (arr.map(cb), p.then(cb)) can route the receiver's
 	// taint into the callback's parameters.
 	lambdaParams map[string][]string
+
+	// lambdaThis maps a lowered function-value node to the stable `this` node its body
+	// reads — minted only for a callback that binds a `this` of its own (a JS function
+	// expression; an arrow keeps the lexical one) AND is an inline argument of an
+	// each/forEach call, the invocation that carries the iterated element as `this`. An
+	// iteration helper routes the element there, so a zero-parameter callback that reads
+	// `this` still receives the element.
+	lambdaThis map[string]string
+
+	// fnThis is the this-node the body being lowered inherited from an enclosing inline
+	// iteration callback's mint ("" when none): the one `this` binding a nested function
+	// expression's own `this` must shadow rather than resolve to, since the language gives
+	// the nested body a `this` of its own at every call.
+	fnThis string
 
 	// classSelf is the stable implicit-`this` node of a class, keyed by "ns\x1fClass" — one
 	// node for the whole class, not one per method, so a field one method writes through
@@ -1830,6 +1859,7 @@ var (
 	analysisFunctionResult  = analysisEventSpec{path: "analysis.function.result", method: "result"}
 	analysisClassContext    = analysisEventSpec{path: "analysis.class.context", method: "context"}
 	analysisParameterEntry  = analysisEventSpec{path: "analysis.parameter.entry", method: "entry"}
+	analysisParameterMember = analysisEventSpec{path: "analysis.parameter.member", method: "member"}
 	analysisGlobalMutation  = analysisEventSpec{path: "analysis.global.mutation", method: "mutation"}
 )
 
@@ -2013,6 +2043,144 @@ func (l *lowerer) parameterEntry(paramNode, loc string, tokens []string) {
 	}
 	call := l.nodeInline("Call", loc, nil, analysisParameterEntry.method, analysisParameterEntry.path, strings.Join(tokens, "\x00"), "")
 	l.flow(call, paramNode)
+}
+
+// paramMemberEventLimit bounds the member events one function's parameters can mint, so a
+// class with dozens of decorated members costs a bounded number of nodes per handler that
+// names it as a parameter type.
+const paramMemberEventLimit = 16
+
+// paramMemberHookLimit bounds the members one class contributes to the hook index, mirroring
+// the delegated-callee bounds: the first few members by name, not a transitive summary of the
+// class.
+const paramMemberHookLimit = 8
+
+// paramMemberHook is one class member a framework invokes: its declaration name plus the
+// decorator evidence its own parameter entries carry.
+type paramMemberHook struct {
+	name       string
+	decorators []string
+}
+
+// parameterMemberAnalysisEvents mints the members a framework applies while building this
+// function's arguments. A parameter entry already says "an external caller or framework
+// populates this parameter"; what it cannot say is what the framework DID while building the
+// value — a validation a framework runs over a request-body model is a call in no function's
+// graph, so a control written in it can neither dominate the endpoint's sink nor be credited
+// by any coverage clause, however the control is spelled.
+//
+// The link is resolution, not vocabulary: a parameter whose declared type resolves to a class
+// in the program is built by consulting that class, and a member of it whose OWN arguments a
+// framework populates (it has parameter entries, carrying decorator evidence) is one the
+// framework invokes. Which of those members is a validation, and what it validates, is
+// binding data — the event carries the member's name and its decorators and nothing else.
+//
+// The event is minted at the head of the function's own region, ahead of every body node, so
+// it dominates each sink in the function: the framework applies the member before the
+// function runs, on every path into it.
+func (l *lowerer) parameterMemberAnalysisEvents(info *funcInfo, st nir.FuncDef) {
+	if info == nil || len(l.effectiveParamEntries(info)) == 0 {
+		return // an argument nothing external populates is not one a framework built
+	}
+	hooks := l.memberHookIndex()
+	if len(hooks) == 0 {
+		return
+	}
+	imports := l.importTables[l.curModule]
+	emitted := 0
+	for i, p := range st.Params {
+		typ := info.paramTypes[p]
+		if typ == "" || info.params[p] == "" {
+			continue
+		}
+		pair, ok := l.resolveTypeName(typ, imports)
+		if !ok {
+			continue
+		}
+		for _, hook := range hooks[pair[0]+"::"+pair[1]] {
+			if emitted >= paramMemberEventLimit {
+				return
+			}
+			emitted++
+			tokens := append([]string{
+				"function_name:" + st.Name,
+				"param_name:" + p,
+				"param_index:" + strconv.Itoa(i),
+				"param_type:" + typ,
+				"member_name:" + hook.name,
+			}, hook.decorators...)
+			l.parameterMember(info.params[p], st.Loc, tokens)
+		}
+	}
+}
+
+func (l *lowerer) parameterMember(paramNode, loc string, tokens []string) {
+	if paramNode == "" || len(tokens) == 0 {
+		return
+	}
+	if loc == "" {
+		loc = "?:0"
+	}
+	call := l.nodeInline("Call", loc, nil, analysisParameterMember.method, analysisParameterMember.path, strings.Join(tokens, "\x00"), "")
+	l.flow(call, paramNode)
+}
+
+// memberHookIndex indexes the class members a framework invokes, keyed by declaring class.
+// Built once, after pass 1 has registered every module, from the members' own parameter
+// entries — the one fact that survives the pass-1 cache (fiGob.ParamEntries), so a module
+// replayed from the cache contributes its members exactly as a freshly-registered one does.
+func (l *lowerer) memberHookIndex() map[string][]paramMemberHook {
+	if l.memberHooks != nil {
+		return l.memberHooks
+	}
+	byClass := map[string][]paramMemberHook{}
+	for _, fi := range l.funcQual {
+		if fi.cls == "" || len(fi.paramEntries) == 0 {
+			continue
+		}
+		var decs []string
+		seen := map[string]bool{}
+		for _, pe := range fi.paramEntries {
+			for _, tok := range paramEntryDecoratorTokens(pe) {
+				if !seen[tok] {
+					seen[tok] = true
+					decs = append(decs, tok)
+				}
+			}
+		}
+		if len(decs) == 0 {
+			continue
+		}
+		key := fi.module + "::" + fi.cls
+		byClass[key] = append(byClass[key], paramMemberHook{name: fi.name, decorators: decs})
+	}
+	out := make(map[string][]paramMemberHook, len(byClass))
+	for key, hooks := range byClass {
+		sort.Slice(hooks, func(i, j int) bool { return hooks[i].name < hooks[j].name })
+		if len(hooks) > paramMemberHookLimit {
+			hooks = hooks[:paramMemberHookLimit]
+		}
+		out[key] = hooks
+	}
+	l.memberHooks = out
+	return out
+}
+
+// paramEntryDecoratorTokens is the decorator evidence one parameter entry carries: the
+// spellings the Python and JavaScript frontends record for a decorated declaration. A member
+// with none is not one a framework hooks, and a frontend that records none contributes no
+// members at all.
+func paramEntryDecoratorTokens(pe nir.ParamEntry) []string {
+	var out []string
+	for _, tok := range pe.Tokens {
+		switch {
+		case strings.HasPrefix(tok, "decorator_path:"),
+			strings.HasPrefix(tok, "decorator_method:"),
+			strings.HasPrefix(tok, "route_path:"):
+			out = append(out, tok)
+		}
+	}
+	return out
 }
 
 func (l *lowerer) syntheticCall(path, method, id, loc string, valToks ...string) string {
@@ -3127,6 +3295,8 @@ func newLowerer(prog nir.Program, resolveImports bool, ctorTypes map[string]stri
 		resolveImports:   resolveImports,
 		ctorTypes:        ctorTypes,
 		fieldCtorTypes:   map[string]string{},
+		ctorParamFields:  map[string][]ctorParamField{},
+		ctorFieldArgs:    map[string]string{},
 		globalCtorTypes:  map[string]string{},
 		phiOperands:      map[string][]string{},
 		g:                newGraphStore(estimateGraphNodeHint(prog)),
@@ -3145,8 +3315,10 @@ func newLowerer(prog nir.Program, resolveImports bool, ctorTypes map[string]stri
 		aliasTables:      map[string]map[string]calleeAlias{},
 		moduleTech:       map[string]string{},
 		moduleGlobals:    map[string]map[string]string{},
+		globalPkgRoots:   map[string]string{},
 		classStatics:     map[string]string{},
 		staticDeclMemo:   map[string]string{},
+		ivarSlots:        map[string]string{},
 		containers:       map[string]*containerInfo{},
 		pendingReads:     map[string]map[string][]string{},
 		structFields:     map[string]string{},
@@ -3157,6 +3329,7 @@ func newLowerer(prog nir.Program, resolveImports bool, ctorTypes map[string]stri
 		dynSQLVar:        map[string]bool{},
 		debugPayloadVar:  map[string]bool{},
 		lambdaParams:     map[string][]string{},
+		lambdaThis:       map[string]string{},
 		classSelf:        map[string]string{},
 		classCtors:       map[string]string{},
 		paramObjects:     map[string]bool{},
@@ -3353,7 +3526,7 @@ func moduleTech(file string) string {
 		return "java"
 	case strings.HasSuffix(file, ".js"), strings.HasSuffix(file, ".jsx"), strings.HasSuffix(file, ".mjs"), strings.HasSuffix(file, ".cjs"), strings.HasSuffix(file, ".html"), strings.HasSuffix(file, ".htm"):
 		return "javascript"
-	case strings.HasSuffix(file, ".ts"), strings.HasSuffix(file, ".tsx"):
+	case strings.HasSuffix(file, ".ts"), strings.HasSuffix(file, ".tsx"), strings.HasSuffix(file, ".mts"), strings.HasSuffix(file, ".cts"):
 		return "typescript"
 	case strings.HasSuffix(file, ".py"):
 		return "python"
@@ -3507,6 +3680,7 @@ func (l *lowerer) run() error {
 	l.collectAddressTaken()
 	l.collectGlobalCtorTypes() // before the field pass: a field write may construct through a factory-returned global
 	l.collectFieldCtorTypes()
+	l.collectCtorParamFields() // joins construction sites with the classes' own methods: settled before either lowers (see ctor_param_field.go)
 	for _, m := range l.prog.Modules {
 		l.curModule, l.curClass, l.curNS, l.curFile = m.Key, "", ModuleNS(m), m.File
 		body := l.bodyOf(m)
@@ -3521,6 +3695,7 @@ func (l *lowerer) run() error {
 // derived from another file would go stale with nothing to invalidate it.
 func (l *lowerer) lowerModuleBody(body nir.Module) {
 	l.mutGlobals = l.moduleMutatedGlobals(body.Body)
+	l.collectGlobalPackageRoots(body)
 	l.block(body.Body, l.moduleScope(body))
 	l.emitRecursionCycles()
 }
@@ -3660,7 +3835,7 @@ func usesModuleGlobalSlots(file string) bool {
 }
 
 func isJSLikeModule(file string) bool {
-	for _, ext := range []string{".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"} {
+	for _, ext := range []string{".js", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".mjs", ".cjs"} {
 		if strings.HasSuffix(file, ext) {
 			return true
 		}
@@ -3718,6 +3893,41 @@ func (l *lowerer) classStaticSlot(name string) string {
 	slot := l.nodeInlineWithID(sigID("", "__static", "var", key), "Name", l.curFile,
 		map[string]string{"class_static": "true"}, key, key, "", "")
 	l.classStatics[key] = slot
+	return slot
+}
+
+// rubyIvarSlot returns the one node standing for ONE instance variable of ONE Ruby class,
+// keyed by the class's name. A Ruby class is one class however many files reopen it, but
+// the implicit-`this` node a member's element slot hangs off is per-file, so a write and a
+// read of the same `@ivar` in different files — a controller and the ERB view the framework
+// renders from it, which runs with a copy of that controller's instance variables — are two
+// slots nothing joins. Every element slot minted for the member (see memberElemSlot) is
+// bridged to this node in both directions, which makes the class's storage the class's and
+// not the file's. The id is name-derived so a cached module's edges to it stay valid across
+// runs (see nodeWithID); the node itself matches no path, having neither method nor callee.
+func (l *lowerer) rubyIvarSlot(cls, ivar string) string {
+	key := cls + "\x1f" + ivar
+	if slot := l.ivarSlots[key]; slot != "" {
+		return slot
+	}
+	slot := l.nodeInlineWithID(sigID("", "__ivar", "var", key), "Name", l.curFile,
+		map[string]string{"ruby_ivar": "true"}, "", "", "", "")
+	l.ivarSlots[key] = slot
+	return slot
+}
+
+// memberElemSlot returns the receiver's element slot for one declared member of class cls,
+// bridging it to the class-wide slot when the member is a Ruby instance variable (members
+// that keep the `@` sigil — a shape no other language's member names have). Other members
+// return the element slot unchanged.
+func (l *lowerer) memberElemSlot(self, cls, member, loc string) string {
+	slot := l.elemNode(self, member, loc)
+	if !strings.HasPrefix(member, "@") {
+		return slot
+	}
+	iv := l.rubyIvarSlot(cls, member)
+	l.flow(slot, iv)
+	l.flow(iv, slot)
 	return slot
 }
 
@@ -4161,7 +4371,12 @@ func (l *lowerer) stmt(s nir.Stmt, sc *scope) {
 		prev := l.curClass
 		l.curClass = st.Name
 		l.classNest = append(l.classNest, st.Name)
-		l.classContextAnalysisEvent(st.Loc, st.Name, st.Bases, l.classMemberContextTokens(st.Body))
+		// The class's own field annotations go in ahead of the member walk: a field is not a
+		// member the walk collects (it lowers to a bare assignment), and a class that declares
+		// no methods at all -- the shape an entity whose fields carry validation constraints
+		// usually takes -- would otherwise have no member evidence for them to ride on.
+		memberTokens := append(append([]string{}, st.FieldAnnotations...), l.classMemberContextTokens(st.Body)...)
+		l.classContextAnalysisEvent(st.Loc, st.Name, st.Bases, memberTokens)
 		l.block(st.Body, newScope())
 		l.classNest = l.classNest[:len(l.classNest)-1]
 		l.curClass = prev
@@ -4295,6 +4510,9 @@ func (l *lowerer) stmt(s nir.Stmt, sc *scope) {
 		saveDecorators := l.curDecorators
 		l.curDecorators = append(append([]string{}, st.ContextTokens...), st.Decorators...)
 		l.functionContextAnalysisEvent(st.Loc, l.curDecorators)
+		// Ahead of every body node, so a member a framework applies while building an
+		// argument dominates each sink in this function (see parameterMemberAnalysisEvents).
+		l.parameterMemberAnalysisEvents(info, st)
 		saveStatic := l.curStatic
 		l.curStatic = st.Static // a nested `def` is an instance method again, so this is not inherited
 		saveFunc := l.curFunc
@@ -4474,7 +4692,7 @@ func (l *lowerer) stmt(s nir.Stmt, sc *scope) {
 						l.flow(targetVal, d)
 					}
 				} else if self := sc.node["this"]; self != "" {
-					l.flow(targetVal, l.elemNode(self, t, st.Loc))
+					l.flow(targetVal, l.memberElemSlot(self, l.curClass, t, st.Loc))
 				}
 			}
 			if sc.lex[t] && !st.Decl {
@@ -4535,7 +4753,7 @@ func (l *lowerer) stmt(s nir.Stmt, sc *scope) {
 					l.flow(n, d)
 				}
 			} else if self := sc.node["this"]; self != "" {
-				l.flow(n, l.elemNode(self, st.Target, st.Loc))
+				l.flow(n, l.memberElemSlot(self, l.curClass, st.Target, st.Loc))
 			}
 		}
 		sc.setNode(st.Target, n)
@@ -4883,7 +5101,7 @@ func (l *lowerer) eval(e nir.Expr, sc *scope) string {
 		// so they stay untouched — sink matching is preserved.)
 		if l.curClass != "" {
 			if self := sc.node["this"]; self != "" && l.classMemberSet(l.curModule, l.curClass)[ex.ID] {
-				return l.elemNode(self, ex.ID, ex.Loc)
+				return l.memberElemSlot(self, l.curClass, ex.ID, ex.Loc)
 			}
 		}
 		var props map[string]string
@@ -5169,11 +5387,47 @@ func (l *lowerer) eval(e nir.Expr, sc *scope) string {
 				l.parameterEntry(paramNode, ex.Loc, pe.Tokens)
 			}
 		}
+		// A callback that binds a `this` of its own (a JS function expression — an arrow keeps
+		// the lexical one, so it never carries the mark) gets ONE stable this-node instead of a
+		// fresh node per occurrence, but only where something actually invokes it with the
+		// iterated element as `this`: an inline argument of an each/forEach call, the shape
+		// the frontend's call_method mark names (eachElementCallback). Minted only for the
+		// spelling whose ONLY channel is `this` — a callback that names no parameter and reads
+		// `this` — because a callback that names its parameters holds the element by name, and
+		// standing in one node for every `this` it reads merges flows the per-occurrence nodes
+		// keep apart (a library plugin's receiver-anchored iteration reaches reads it should
+		// not). A class method's `this` is a binding the body inherits, so it suppresses the
+		// mint; an enclosing callback's minted node is not (this body binds its own), so it is
+		// overridden. The node is what an iteration helper's element-as-`this` invocation
+		// ($.each, forEach) is routed into below.
+		var thisNode string
+		if ex.BindsThis && l.eachElementCallback(ex) && len(paramNodes) == 0 &&
+			(inner.node["this"] == "" || l.fnThis != "") &&
+			l.freeNames(ex.Body, ex.Params)["this"] {
+			thisNode = l.nodeInline("Name", ex.Loc, nil, "this", "this", "", "")
+			inner.setNode("this", thisNode)
+		}
+		// A function expression that minted nothing still binds a `this` of its own at every
+		// call, so an enclosing callback's minted node must not stand in for its `this` reads:
+		// hide it for the body (a nested arrow then reads the same hidden binding, the
+		// per-occurrence spelling it always had). A class method's `this` stays visible — a
+		// nested function resolving it lexically is the approximation that codebase has
+		// always had.
+		savedFnThis := l.fnThis
+		switch {
+		case thisNode != "":
+			l.fnThis = thisNode
+		case ex.BindsThis && l.fnThis != "":
+			inner.setNode("this", "")
+			l.fnThis = ""
+		}
 		l.block(ex.Body, inner)
+		l.fnThis = savedFnThis
 		sc.undoFunc(fm)
 		l.region, l.funcRoot, l.branchCond = saveRegion, saveRoot, saveCond
 		fn := l.node("Func", ex.Loc, nil)
 		l.lambdaParams[fn] = paramNodes // for higher-order callback dispatch
+		l.lambdaThis[fn] = thisNode     // for element-as-`this` iteration dispatch
 		return fn
 	}
 	return l.node("Const", "?:0", nil)
@@ -5489,12 +5743,19 @@ var argMutators = map[string]bool{
 }
 
 // mutatedVar returns the variable a builder/accumulator call mutates: the
-// receiver of a recvMutator method, or arg0 of an argMutator function.
+// receiver of a recvMutator method, or arg0 of an argMutator function. A fluent
+// chain (`sb.append(c).append(t)`) takes the previous link's call result as its
+// receiver, so the mutated variable is the one at the chain's base.
 func mutatedVar(call nir.Call) string {
 	if recvMutators[call.Method] {
 		if at, ok := call.Callee.(nir.Attr); ok {
 			if nm, ok := at.Base.(nir.Name); ok {
 				return nm.ID
+			}
+			if inner, ok := at.Base.(nir.Call); ok && recvMutators[inner.Method] {
+				if v := mutatedVar(inner); v != "" {
+					return v
+				}
 			}
 		}
 	}
@@ -5900,6 +6161,11 @@ func (l *lowerer) evalCall(call nir.Call, sc *scope) string {
 	// require the call to be on P rather than on any receiver sharing the
 	// method name.
 	recvPackage := resolveReceiverPackage(calleePath, l.importTables[l.curModule])
+	if recvPackage == "" {
+		// the import table cannot see through a variable, and a module-level variable built
+		// from an import still speaks for that import's package (see receiver_global_package.go)
+		recvPackage = l.receiverGlobalPackage(calleePath)
+	}
 	if recvPackage != "" {
 		propCount++
 	}
@@ -6234,6 +6500,16 @@ func (l *lowerer) evalCall(call nir.Call, sc *scope) string {
 				}
 			}
 		}
+		// `recv.forEach(cb)` also invokes cb with the element as `this` in the jQuery-heritage
+		// spelling, so a callback that reads `this` instead of naming a parameter still
+		// receives the element (see lambdaThis for which callbacks that is).
+		if call.Method == "forEach" {
+			for _, av := range argVals {
+				if tn := l.lambdaThis[av]; tn != "" {
+					l.flow(recvNode, tn)
+				}
+			}
+		}
 		// self-passing scope functions (`recv.With/Also/Apply/Tap/Let(x => …)` — C# fluent
 		// helpers, Kotlin scope functions) invoke the lambda WITH THE RECEIVER, so the lambda's
 		// param IS the receiver: alias them so a field mutation via the param (`x.Field = …`)
@@ -6256,6 +6532,7 @@ func (l *lowerer) evalCall(call nir.Call, sc *scope) string {
 	// callback argument itself is the evidence that the call is higher-order. FN-safe
 	// over-approximation.
 	l.flowArgsIntoCallbackParams(call, argVals, sc)
+	l.flowEachCallbackThis(call, argVals)
 	l.applyTargetArgsCallback(call, argVals, sc)
 	// Interprocedural taint. An arg routed into a RESOLVED local function flows through that
 	// function's body (arg → param → … → ret → result), so an in-body transform is
@@ -6306,6 +6583,14 @@ func (l *lowerer) evalCall(call nir.Call, sc *scope) string {
 	dynamicCallback := len(targets) == 0 && l.dynamicFunctionParamCall(call.Callee, sc)
 	if dynamicCallback {
 		targets = l.dynamicCallbackTargets()
+	}
+	// `this.<field>(...)` whose field is filled from a constructor parameter: the call's real
+	// callee is the function value a construction site passed for that parameter, which no
+	// declaration names. Route the arguments to the per-(class, field) node those sites'
+	// function literals are fed from (see ctor_param_field.go); the call keeps every edge it
+	// had as an unresolved call.
+	if len(targets) == 0 {
+		l.flowCtorFieldArgs(call, args)
 	}
 	mapped := l.flowTemplateRender(call, argVals, recvNode, result)
 	for _, target := range targets {
@@ -6407,6 +6692,12 @@ func (l *lowerer) evalCall(call nir.Call, sc *scope) string {
 				result = l.syntheticCall(analysisFunctionResult.path, analysisFunctionResult.method, result, call.Loc, entry.Tokens...)
 			}
 		}
+	}
+	// a construction site is where a function-typed constructor parameter gets its value:
+	// join this site's function-literal arguments with the `this.<field>(...)` dispatches of
+	// the class being built. See ctor_param_field.go.
+	for _, target := range targets {
+		l.pairCtorFieldArgs(target, recvForTargets, argVals)
 	}
 	// string-keyed dispatch: `presets.apply('env')` runs whatever a plugin registered under
 	// that key, an edge no callee name reaches. See dispatch_key.go.
@@ -6512,6 +6803,43 @@ func (l *lowerer) flowArgsIntoCallbackParams(call nir.Call, argVals []string, sc
 			}
 		}
 	}
+}
+
+// flowEachCallbackThis routes the iterated collection into the `this` node of an
+// argument-anchored iteration helper's callback: `$.each(coll, cb)` / `each(coll, cb)` /
+// `forEach(coll, cb)` invoke cb with the element as `this` (jQuery's documented spelling),
+// so a callback that reads `this` — including one with no named parameters at all —
+// receives the collection's taint. The collection is the call's first argument, and a lone
+// argument is the receiver-anchored `recv.forEach(cb)` spelling, which the receiver-side
+// dispatch above already carries. FN-safe over-approximation.
+func (l *lowerer) flowEachCallbackThis(call nir.Call, argVals []string) {
+	if call.Method != "each" && call.Method != "forEach" || len(argVals) < 2 {
+		return
+	}
+	coll := argVals[0]
+	if coll == "" || len(l.lambdaParams[coll]) > 0 {
+		return // the first argument is itself a callback, not the iterated collection
+	}
+	for _, av := range argVals[1:] {
+		if tn := l.lambdaThis[av]; tn != "" {
+			l.flow(coll, tn)
+		}
+	}
+}
+
+// eachElementCallback reports whether this lambda is an inline argument of an each/forEach
+// call — the frontend's call_method mark names the method of the call a direct-argument
+// lambda was handed to. Those are the callbacks an iteration helper invokes with the
+// iterated element as `this`; a function value nothing routes that way (an object-literal
+// method, an event handler) is called with a `this` the graph has no fact about, so minting
+// a stable this-node for it would invent flows rather than model an invocation.
+func (l *lowerer) eachElementCallback(ex nir.Lambda) bool {
+	for _, tok := range ex.ContextTokens {
+		if tok == "call_method:each" || tok == "call_method:forEach" {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *lowerer) applyTargetArgsCallback(call nir.Call, argVals []string, sc *scope) {
@@ -6924,6 +7252,19 @@ func (l *lowerer) resolveTargets(callee nir.Expr, sc *scope) ([]*funcInfo, bool)
 				return []*funcInfo{f}, false
 			}
 		}
+		// In Ruby a bare call dispatches on self, so the enclosing class's own method is what
+		// runs and a same-named top-level def — reachable only as Object's last-resort private
+		// — must not capture it. Ruby keys every file to the one module "", so a top-level def
+		// anywhere in the program (a spec's `klass = Class.new(X) do def nm…end end` stub)
+		// sits in that flat namespace and, winning the module-level lookup below, silently
+		// stole calls the class makes to its own private methods. Class first, module second.
+		// Left in today's order for the languages that spell a bare call as a module function
+		// (a Python or JavaScript method call is `self.nm` / `this.nm`, never bare `nm`).
+		if moduleTech(l.curFile) == "ruby" && l.curClass != "" {
+			if f := l.funcQual[l.curModule+"::"+l.curClass+"."+nm]; f != nil {
+				return []*funcInfo{f}, false
+			}
+		}
 		if f := l.funcQual[l.curModule+"::"+nm]; f != nil {
 			return []*funcInfo{f}, false
 		}
@@ -6932,6 +7273,20 @@ func (l *lowerer) resolveTargets(callee nir.Expr, sc *scope) ([]*funcInfo, bool)
 		// the call is unresolved and the conservative arg→result edge over-taints the result.
 		if l.curClass != "" {
 			if f := l.funcQual[l.curModule+"::"+l.curClass+"."+nm]; f != nil {
+				// An ABSTRACT declaration has no body for the arguments to run through: they
+				// were binding into a bodyless declaration's parameters, where nothing reads
+				// them. What runs is an overriding body — the same family dispatch
+				// resolveOnType gives a receiver typed to this class, reported reach-only for
+				// the same reason it is there (the overrides' param and return nodes are
+				// shared across call sites). With no override in the scan, stay unresolved so
+				// the call keeps the conservative arg→result edge a bodyless declaration
+				// cannot replace.
+				if f.abstract {
+					if derived := l.resolveDerivedMethods(l.curClass, nm); len(derived) > 0 {
+						return derived, true
+					}
+					return nil, false
+				}
 				return []*funcInfo{f}, false
 			}
 		}
@@ -7009,6 +7364,27 @@ func (l *lowerer) resolveTargets(callee nir.Expr, sc *scope) ([]*funcInfo, bool)
 						}
 					}
 				}
+				// `Class.FIELD.method()` — the receiver roots at a CLASS NAME and reads one
+				// of that class's declared fields: the singleton idiom
+				// (`HttpArtifactFetcher.INSTANCE.fetch(u)`), the field inherited from a base
+				// when the class named at the call site does not declare it itself
+				// (`DerivedFetcher.INSTANCE` with INSTANCE on the fetcher base), which is how
+				// Java resolves the name and what classFieldType walks. The field's declared
+				// type is the class's own statement of what the receiver holds (classFields,
+				// the same table the struct-field route above reads), so this is a
+				// declaration the scan owns rather than a guess — which matters because the
+				// root is neither a local the scope types nor the implicit receiver, so every
+				// other route on a member receiver, including the project-value guess below,
+				// refuses a class name by construction.
+				if cm, ok := l.classModule(root.ID, imports); ok {
+					if ft := l.classFieldType(cm, root.ID, qual.Attr); ft != "" {
+						if fmod, ok := l.classModule(ft, imports); ok {
+							if targets, reachOnly, settled := l.resolveOnType([2]string{fmod, ft}, c.Attr); settled {
+								return targets, reachOnly
+							}
+						}
+					}
+				}
 			}
 			// `$this->model->list_items()` — a method invoked on a PROPERTY of a project
 			// value. Nothing declares what the property holds (an untyped property is the
@@ -7073,6 +7449,12 @@ func (l *lowerer) resolveTargets(callee nir.Expr, sc *scope) ([]*funcInfo, bool)
 		// value connects to the call result — the canonical interprocedural-across-files miss.
 		// The uniqueness guard avoids mis-resolving same-named methods on different types.
 		if f, ok := l.uniqueTechFuncInfo(l.funcShort[c.Attr]); ok {
+			return []*funcInfo{f}, false
+		}
+		// The one ambiguity that guard over-counts: a class declaring a CLASS-LEVEL method of
+		// the name beside an INSTANCE one is two declarations of the name but one candidate for
+		// a receiver that is not the class itself. See uniqueInstanceFuncInfo.
+		if f, ok := l.uniqueInstanceFuncInfo(l.funcShort[c.Attr]); ok {
 			return []*funcInfo{f}, false
 		}
 	}
@@ -7190,6 +7572,13 @@ func (l *lowerer) computeOverrideFamily(attr string) []*funcInfo {
 // value this project owns — the enclosing method's `this`, or a local or parameter the
 // scope holds. `$this->model`, `$conn->handle` and `$rows[0]->row` all qualify; `pkg.Cfg`
 // and a bare unknown global do not, because what they name is declared elsewhere.
+//
+// The scope is consulted before the import table, because a binding the scope holds is
+// the language's own answer to which of the two the name means: a function's assignment
+// or parameter shadows a module-level import for the whole function (`from helpers
+// import audit` then `audit = Profile()`), and a package-level declaration shadows a
+// Go import the same way. Reading the table first made the shadowed spelling name a
+// library, which is how a handler-to-service call through that local stopped resolving.
 func (l *lowerer) receiverRootIsProjectValue(e nir.Expr, sc *scope, imports map[string]importEntry) bool {
 	for {
 		switch v := e.(type) {
@@ -7200,11 +7589,11 @@ func (l *lowerer) receiverRootIsProjectValue(e nir.Expr, sc *scope, imports map[
 		case nir.Index:
 			e = v.Base
 		case nir.Name:
-			if _, isImport := imports[v.ID]; isImport {
-				return false
-			}
 			if sc.node[v.ID] != "" { // a local or parameter holds it
 				return true
+			}
+			if _, isImport := imports[v.ID]; isImport {
+				return false
 			}
 			// the implicit receiver, in the spellings `eval` maps onto the stable self node:
 			// a scan's merged Program drops the per-language SelfName (see the FuncDef arm),
@@ -7548,6 +7937,33 @@ func (l *lowerer) uniqueTechFuncInfo(in []*funcInfo) (*funcInfo, bool) {
 	return found, found != nil
 }
 
+// uniqueInstanceFuncInfo is uniqueTechFuncInfo over the INSTANCE declarations only: a
+// class-level declaration of the name (`def self.x`, `class << self`) is not a candidate for a
+// member call whose receiver is not the class itself, which is the one call shape that asks —
+// every route that could have named the class has already failed by then (see callNamesClassLevel:
+// "every other receiver is an instance"). So a name that is unique among instance methods is not
+// made ambiguous by a class-level method of it, whether that one sits in the same class or —
+// the shape a Struct block produces, where the instance half is attributed to the enclosing
+// module — in another. The uniqueness guard itself is unchanged: a second INSTANCE declaration
+// of the name, on any class, still refuses.
+func (l *lowerer) uniqueInstanceFuncInfo(in []*funcInfo) (*funcInfo, bool) {
+	if len(in) == 0 {
+		return nil, false
+	}
+	curTech := l.moduleTech[l.curModule]
+	var found *funcInfo
+	for _, info := range in {
+		if info == nil || info.static || !compatibleTech(curTech, l.moduleTech[info.module]) {
+			continue
+		}
+		if found != nil {
+			return nil, false // ambiguous — second compatible instance declaration
+		}
+		found = info
+	}
+	return found, found != nil
+}
+
 func (l *lowerer) resolveDerivedMethods(class, method string) []*funcInfo {
 	var out []*funcInfo
 	seenClass := map[string]bool{}
@@ -7704,6 +8120,48 @@ func (l *lowerer) resolveBaseMethods(modkey, class, method string) []*funcInfo {
 	}
 	walk(modkey, class, 0)
 	return out
+}
+
+// classFieldType is the declared type of one class field, as the class that DECLARES it
+// wrote it down. A field need not be declared on the class the call site spells: Java
+// resolves `Derived.FIELD` through the hierarchy, so a static singleton a base declares is
+// the subclass's to name (`DerivedFetcher.INSTANCE.fetch(u)` with INSTANCE on the fetcher
+// base). The walk is resolveBaseMethods' — nearest declaration first, so a base declaring
+// the field shadows whatever a higher ancestor declares, cycle-safe, cross-module by short
+// name — applied to classFields, the declaration table, rather than to methods.
+func (l *lowerer) classFieldType(modkey, cls, fld string) string {
+	if cls == "" || fld == "" {
+		return ""
+	}
+	visited := map[string]bool{}
+	var walk func(modkey, cls string, depth int) string
+	walk = func(modkey, cls string, depth int) string {
+		qual := modkey + "::" + cls
+		if visited[qual] || depth >= maxInheritedLookupDepth {
+			return ""
+		}
+		visited[qual] = true
+		if t := l.classFields[qual][fld]; t != "" {
+			return t
+		}
+		for _, base := range l.classBaseNames[qual] {
+			baseMod := modkey
+			if !l.classQual[modkey+"::"+base] {
+				mods := l.classDefs[base]
+				if len(mods) != 1 {
+					continue // base unknown or ambiguous by short name: nowhere to walk
+				}
+				for bm := range mods {
+					baseMod = bm
+				}
+			}
+			if t := walk(baseMod, base, depth+1); t != "" {
+				return t
+			}
+		}
+		return ""
+	}
+	return walk(modkey, cls, 0)
 }
 
 // classModule returns the module key a class name resolves to (ok=false if it

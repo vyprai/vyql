@@ -43,7 +43,7 @@ var languages = sync.OnceValue(func() []Language {
 	return []Language{
 		{"go", map[string]bool{".go": true}, golang.Extract, bindings.GoBindings},
 		{"python", map[string]bool{".py": true}, treesitter.ExtractPython, bindings.PythonBindings},
-		{"javascript", map[string]bool{".js": true, ".jsx": true, ".ts": true, ".tsx": true, ".mjs": true, ".cjs": true, ".vue": true, ".html": true, ".htm": true},
+		{"javascript", map[string]bool{".js": true, ".jsx": true, ".ts": true, ".tsx": true, ".mts": true, ".cts": true, ".mjs": true, ".cjs": true, ".vue": true, ".html": true, ".htm": true},
 			treesitter.ExtractJavaScript, bindings.JsBindings},
 		{"ruby", map[string]bool{".rb": true, ".erb": true}, treesitter.ExtractRuby, bindings.RubyBindings},
 		{"java", map[string]bool{".java": true}, treesitter.ExtractJava, bindings.JavaBindings},
@@ -60,6 +60,10 @@ var languages = sync.OnceValue(func() []Language {
 		{"swift", map[string]bool{".swift": true}, treesitter.ExtractSwift, bindings.SwiftBindings},
 		{"perl", map[string]bool{".pl": true, ".pm": true, ".cgi": true}, treesitter.ExtractPerl, bindings.PerlBindings},
 		{"solidity", map[string]bool{".sol": true}, treesitter.ExtractSolidity, bindings.SolidityBindings},
+		// Cairo (Starknet). One grammar reads both eras of the language: Cairo 0
+		// (`func`/`end`, the pre-migration Starknet contracts) and Cairo 1 (`fn`,
+		// everything since 2023).
+		{"cairo", map[string]bool{".cairo": true}, treesitter.ExtractCairo, bindings.CairoBindings},
 		{"objc", map[string]bool{".m": true}, treesitter.ExtractObjC, bindings.ObjCBindings},
 		{"elixir", map[string]bool{".ex": true, ".exs": true}, treesitter.ExtractElixir, bindings.ElixirBindings},
 		{"dart", map[string]bool{".dart": true}, treesitter.ExtractDart, bindings.DartBindings},

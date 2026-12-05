@@ -527,6 +527,13 @@ func v2PresenceValuePrefix(field string) string {
 		return "binary_shape:"
 	case "assign":
 		return "assign:"
+	// An augmented assignment's own family: target, operator and value as the
+	// code spells them (`augassign:size-=0`). Kept apart from `assign:` so a
+	// compound write can neither satisfy nor fail a predicate over plain
+	// assignments, and so the operator -- the one fact the augmented kind adds
+	// -- stays in the value a definition names.
+	case "augAssign":
+		return "augassign:"
 	case "assignShape":
 		return "assign_shape:"
 	case "assignOpShape":
@@ -627,6 +634,12 @@ func v2PresenceValuePrefix(field string) string {
 		return "loop_cursor:"
 	case "loopUpdate":
 		return "loop_update:"
+	// One loop advancing the same index in its header and as the subscript it writes
+	// through in its body, which steps that write index twice per iteration. Unlike
+	// loopUpdate this names a loop, not a spelling, so a sibling loop repeating the
+	// clause cannot satisfy it.
+	case "loopWriteDoubleStep":
+		return "loop_write_double_step:"
 	case "loopProgressHiddenInCall":
 		return "loop_progress_hidden_in_call="
 	case "convertSvgMultiSvgSanitizerBypass":
@@ -645,6 +658,16 @@ func v2PresenceValuePrefix(field string) string {
 		return "return_identifier:"
 	case "returnType":
 		return "return_type:"
+	// The Rust signature facts: which of the four receiver borrow shapes a
+	// method takes (`receiver:&mut self` compacts to `receiver:&mutself`), and
+	// the impl header a method sits in -- the type being implemented, with its
+	// lifetimes and generics, and the trait when the impl is for one.
+	case "receiver":
+		return "receiver:"
+	case "implType":
+		return "impl_type:"
+	case "implTrait":
+		return "impl_trait:"
 	case "metadataExportAfterSensitiveKey":
 		return "metadata_export_after_sensitive_key:"
 	case "metadataExportAfterSensitiveSource":
@@ -703,10 +726,38 @@ func v2PresenceValuePrefix(field string) string {
 		return "decorator_path:"
 	case "fieldType":
 		return "field_type:"
+	// The command-gate pairing a Rust function context carries: which
+	// compile-time command-name array the function gates with, what that array
+	// lists, which commands the binary's clap subcommand enum declares, and
+	// which of those declared commands the array omits.
+	case "gateArray":
+		return "gate_array:"
+	case "gateEntry":
+		return "gate_entry:"
+	case "gateSubcommand":
+		return "gate_subcommand:"
+	case "gateOmission":
+		return "gate_omission:"
+	// A condition that had already held when a call was reached: an `&&`
+	// operand to its left, or the condition of the `if` whose consequence arm
+	// the call sits in. The callee and its guard ride one token
+	// (`call_guard:canReadFrom=!name.equals(other)`), so a predicate about a
+	// call the function makes unconditionally cannot be answered by a guarded
+	// one.
+	case "callGuard":
+		return "call_guard:"
 	case "instanceFieldInit":
 		return "instance_field_init:"
 	case "staticFieldInit":
 		return "static_field_init:"
+	// The annotations a class's own field declarations carry, and what each one's
+	// arguments say — the spelling a validation constraint on an entity field takes.
+	// Distinct from `annotation`/`annotationArg`, which are the tokens of the
+	// declaration the event itself belongs to (a method's or a class's own).
+	case "fieldAnnotation":
+		return "field_annotation:"
+	case "fieldAnnotationArg":
+		return "field_annotation_arg:"
 	case "functionModifier":
 		return "function_modifier:"
 	case "method":

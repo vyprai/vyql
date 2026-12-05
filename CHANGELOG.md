@@ -41,6 +41,31 @@ behaviour change, even if no code moved.
   source end swapped, a hop added or removed) now re-reports and can exit 3.
   That is the point of the record: the verdict described the old path.
 
+### Fixed
+
+- **The Java frontend dropped `throw` statements, so a call whose result is
+  thrown never reached the graph.** The statement conversion had no case for
+  `throw_statement`, and the whole statement lowered to nothing: no call node
+  for a binding to label, no argument slot for taint to reach, and no exit fact
+  for the CFG solvers. `throw new ServletException(tainted)` and
+  `throw errors.make(tainted)` were equally invisible, while
+  `ServletException e = new ServletException(tainted); throw e;` — the same
+  construction split over two lines — produced the node the first form lacked.
+
+  A `throw` now lowers as `nir.Terminate`, the form `raise` already had in
+  Python and `throw` in ActionScript. The expression is evaluated like any
+  other, and the statement is recorded as leaving the function without a normal
+  return — which matters beyond the thrown value itself. A guard written as
+  `if (bad) throw new IllegalArgumentException(x);` is the idiomatic Java
+  spelling of "bail out here", and without the exit marker it never dominated
+  the statements after it, so an `unless dominates coveredBy` clause read the
+  guarded and unguarded forms identically. Inside a try body the throw still
+  resumes in its handler rather than marking an exit, which is the lowering's
+  existing rule for `Terminate`.
+
+  BenchmarkJava stays **+1.00** (2,740 cases) and BenchmarkPython
+  **+0.8959**; all 22 OWASP port scores are identical.
+
 ## [0.6.1] - 2026-09-11
 
 ### Fixed
