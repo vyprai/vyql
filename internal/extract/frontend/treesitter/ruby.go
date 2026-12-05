@@ -1022,7 +1022,14 @@ func rbDottedSuffixes(path string) []string {
 // -- but nothing that names which label produced which value, so a method that
 // dispatches on one value to pick another left no readable fact behind. The labels
 // were already present as `literal:` tokens; this is the pairing.
+//
+// A `case` with no subject (`case; when allowed? …`) is an if/elsif chain, not a
+// dispatch on a value: its arms name conditions, so `condition → value` is not a
+// statement the file makes and no token is recorded for one.
 func (c *rbConv) rbCaseArmTokens(n *tree_sitter.Node, add func(string)) {
+	if c.field(n, "value") == nil {
+		return
+	}
 	for _, ch := range c.namedChildren(n) {
 		switch c.kind(ch) {
 		case "when":
@@ -1032,7 +1039,7 @@ func (c *rbConv) rbCaseArmTokens(n *tree_sitter.Node, add func(string)) {
 				switch c.kind(w) {
 				case "pattern":
 					if k := c.namedChildren(w); len(k) > 0 {
-						if lab := rbContextValue(c.text(k[0])); lab != "" {
+						if lab := c.rbCaseLabel(k[0]); lab != "" {
 							labels = append(labels, lab)
 						}
 					}
@@ -1040,7 +1047,7 @@ func (c *rbConv) rbCaseArmTokens(n *tree_sitter.Node, add func(string)) {
 					value = c.rbArmValue(w)
 				}
 			}
-			if value == "" {
+			if value == "" || len(labels) == 0 {
 				continue
 			}
 			for _, lab := range labels {
@@ -1054,6 +1061,36 @@ func (c *rbConv) rbCaseArmTokens(n *tree_sitter.Node, add func(string)) {
 	}
 }
 
+// rbCaseLabel is the label side of a `case_arm:` token: the value a `when` pattern
+// matches the subject against, spelled the way the file states it -- a constant
+// scoped as `Role::Admin` is dotted, as every other path-carrying token is. A
+// pattern that computes its label (`when 'q' + 'r'`, `when params[:action]`) states
+// no single value, so it names nothing: a token built from its source text would
+// carry the expression's spelling rather than a value any subject could equal.
+// A bare name is the same class: Ruby evaluates `when runner` -- a local, or a
+// method call spelled without parentheses -- and `when @mode` reads the variable,
+// so the subject equals whatever the name holds, never the name itself. A
+// constant is the one name that is the value it names.
+func (c *rbConv) rbCaseLabel(n *tree_sitter.Node) string {
+	switch c.kind(n) {
+	case "string":
+		return c.rbStringLiteral(n) // "" when interpolated: not a fixed value
+	case "regex":
+		if lit := rubyRegexPattern(c.text(n)); lit != "" {
+			return rbCompactText(lit)
+		}
+	case "simple_symbol", "hash_key_symbol":
+		return rbSymbolName(c.text(n))
+	case "integer", "float", "true", "false", "nil":
+		return rbContextValue(c.text(n))
+	case "constant", "scope_resolution":
+		if dotted := c.dotted(n); dotted != "?" {
+			return dotted
+		}
+	}
+	return ""
+}
+
 // rbArmValue is the value token of an arm's body: what the arm evaluates to. Ruby
 // takes the value from the body's LAST expression, so only that one is read, and
 // only the forms whose value the file itself states -- a symbol, a non-interpolated
@@ -1064,10 +1101,27 @@ func (c *rbConv) rbCaseArmTokens(n *tree_sitter.Node, add func(string)) {
 // which the file does not say.
 func (c *rbConv) rbArmValue(body *tree_sitter.Node) string {
 	kids := c.namedChildren(body)
+	// A trailing comment is not an expression: `:view # read-only` puts the arm's
+	// value before it, so the last expression is the last child that is not one.
+	for len(kids) > 0 && c.kind(kids[len(kids)-1]) == "comment" {
+		kids = kids[:len(kids)-1]
+	}
 	if len(kids) == 0 {
 		return ""
 	}
 	last := kids[len(kids)-1]
+	// `return <value>` states this arm's result outright, wherever the `case` sits
+	// in the method: for this label the method hands back exactly that value.
+	if c.kind(last) == "return" || c.kind(last) == "return_statement" {
+		ret := c.namedChildren(last)
+		if len(ret) == 1 && c.kind(ret[0]) == "argument_list" {
+			ret = c.namedChildren(ret[0])
+		}
+		if len(ret) != 1 {
+			return ""
+		}
+		last = ret[0]
+	}
 	for c.kind(last) == "parenthesized_statements" {
 		if k := c.namedChildren(last); len(k) > 0 {
 			last = k[len(k)-1]
@@ -1077,7 +1131,7 @@ func (c *rbConv) rbArmValue(body *tree_sitter.Node) string {
 	}
 	switch c.kind(last) {
 	case "simple_symbol", "hash_key_symbol":
-		return strings.TrimSuffix(strings.TrimPrefix(c.text(last), ":"), ":")
+		return rbSymbolName(c.text(last))
 	case "string", "heredoc_body", "heredoc_content":
 		return c.rbStringLiteral(last) // "" when interpolated: not a fixed value
 	case "integer", "float", "true", "false", "nil":
@@ -1090,6 +1144,11 @@ func (c *rbConv) rbArmValue(body *tree_sitter.Node) string {
 		return "super"
 	}
 	return ""
+}
+
+// rbSymbolName is a symbol's bare name, either spelling of it: `:view` and `view:`.
+func rbSymbolName(raw string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(raw, ":"), ":")
 }
 
 func rbContextValue(raw string) string {
