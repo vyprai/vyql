@@ -129,6 +129,47 @@ func (c *rbConv) rbBindTarget(n *tree_sitter.Node, set map[string]bool) {
 	}
 }
 
+// rbDefaultParamInits lowers each defaulted parameter's initializer: `def m(x = expr)`
+// evaluates expr at entry, on the calls that pass nothing for the slot, so it is code the
+// method runs — the same nodes the assignment would have lowered to had the author
+// written it out. Without it the initializer reaches no node at all: a receiverless
+// paren-less call a signature spells has no call site, and the callee's return value
+// reaches neither the parameter's binding nor the assignment that reads it.
+//
+// The assignment sits behind a guard so the parameter KEEPS the value a caller does
+// pass: the branch merge yields a value that is either the argument or the initializer,
+// never the initializer alone. The guard is the parameter's own truthiness — Ruby's
+// `x = init unless x` — rather than a comparison, so the lowering synthesizes no `==`
+// node: a signature like Rack::Protection's `def self.token(session, path: nil,
+// method: :post)` sits in a secret-handling context, and an equality the source never
+// wrote is exactly what a secret-comparison review binding would read as a timing
+// hazard. A non-identifier default target (a destructured `|(...)|` parameter) names
+// no single slot to bind and is skipped.
+func (c *rbConv) rbDefaultParamInits(params *tree_sitter.Node) []nir.Stmt {
+	if params == nil {
+		return nil
+	}
+	var out []nir.Stmt
+	for _, ch := range c.namedChildren(params) {
+		var name, init *tree_sitter.Node
+		switch c.kind(ch) {
+		case "optional_parameter", "keyword_parameter":
+			name, init = c.field(ch, "name"), c.field(ch, "value")
+		}
+		if name == nil || init == nil || c.kind(name) != "identifier" {
+			continue
+		}
+		n := c.text(name)
+		L := c.loc(init)
+		out = append(out, nir.If{
+			Cond: nir.Name{ID: n, Loc: L},
+			Else: []nir.Stmt{nir.Assign{Targets: []string{n}, Value: c.expr(init), Loc: L}},
+			Loc:  L,
+		})
+	}
+	return out
+}
+
 // rbIsLocal reports whether the scope being converted binds name as a local variable.
 // Ruby resolves a bare identifier to the local when the scope has one and to a method call
 // on the implicit receiver when it does not.
@@ -563,10 +604,16 @@ func (c *rbConv) lowerStmt(n *tree_sitter.Node) []nir.Stmt {
 		params := c.params(c.field(n, "parameters"))
 		out := c.rubyFunctionContext(n)
 		// The body's own locals — its parameters included — are what tells a bare
-		// identifier in it apart from a method call (see expr).
+		// identifier in it apart from a method call (see expr). The initializers lower
+		// inside that window too, so a bare name in a default is judged by the method's
+		// own scope: a parameter's name is the local it reads, anything else is a call.
 		oldLocals := c.locals
 		c.locals = c.rbScopeLocals(c.field(n, "parameters"), body)
+		inits := c.rbDefaultParamInits(c.field(n, "parameters"))
 		methodBody := c.rbMethodBody(body)
+		if len(inits) > 0 {
+			methodBody = append(inits, methodBody...)
+		}
 		c.locals = oldLocals
 		// `def self.x` is a class-level method, and so is every `def` inside `class << self`.
 		// A class is free to declare an instance method of the same name; the two are
