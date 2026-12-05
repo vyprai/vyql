@@ -219,19 +219,26 @@ end
 // The label side has to state a value the subject could equal. A `when` whose
 // pattern is computed (`when params[:action]`, `when 'q' + 'r'`) states no single
 // value, so it pairs with nothing -- a token built from its source text would carry
-// the expression's spelling rather than a value. A subjectless `case` is an if/elsif
-// chain rather than a dispatch on a value, so its arms name conditions and record
-// nothing either. A scoped constant is a value, and is spelled dotted the way every
-// other path-carrying token is.
+// the expression's spelling rather than a value. A bare name is that same class:
+// Ruby evaluates `when runner` (a local, or a call spelled without parentheses)
+// and reads `when @mode` / `when $switch`, so the subject equals whatever the name
+// holds, never its spelling. A subjectless `case` is an if/elsif chain rather than
+// a dispatch on a value, so its arms name conditions and record nothing either. A
+// constant -- bare or scoped -- is a value, and the scoped one is spelled dotted
+// the way every other path-carrying token is.
 func TestRubyCaseArmLabelMustStateAValueAgainstASubject(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "reporting.rb")
 	src := []byte(`class Reporter
-  def verb_for(x)
+  def verb_for(x, runner)
     case x
     when Role::Admin then :view
-    when params[:action] then :edit
-    when 'q' + 'r' then :destroy
+    when Integer then :typecast
+    when runner then :edit
+    when @mode then :destroy
+    when $switch then :import
+    when params[:action] then :export
+    when 'q' + 'r' then :review
     end
   end
 
@@ -264,7 +271,13 @@ end
 	if !strings.Contains(verbs, "case_arm:Role.Admin=view") {
 		t.Fatalf("verb_for context missing the scoped-constant arm; context=%q", verbs)
 	}
-	for _, refuse := range []string{"case_arm:params", "case_arm:q"} {
+	if !strings.Contains(verbs, "case_arm:Integer=typecast") {
+		t.Fatalf("verb_for context missing the bare-constant arm; context=%q", verbs)
+	}
+	for _, refuse := range []string{
+		"case_arm:params", "case_arm:q",
+		"case_arm:runner", "case_arm:@mode", "case_arm:$switch",
+	} {
 		if strings.Contains(verbs, refuse) {
 			t.Fatalf("verb_for context carries a computed label %q; context=%q", refuse, verbs)
 		}

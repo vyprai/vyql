@@ -1067,6 +1067,10 @@ func (c *rbConv) rbCaseArmTokens(n *tree_sitter.Node, add func(string)) {
 // pattern that computes its label (`when 'q' + 'r'`, `when params[:action]`) states
 // no single value, so it names nothing: a token built from its source text would
 // carry the expression's spelling rather than a value any subject could equal.
+// A bare name is the same class: Ruby evaluates `when runner` -- a local, or a
+// method call spelled without parentheses -- and `when @mode` reads the variable,
+// so the subject equals whatever the name holds, never the name itself. A
+// constant is the one name that is the value it names.
 func (c *rbConv) rbCaseLabel(n *tree_sitter.Node) string {
 	switch c.kind(n) {
 	case "string":
@@ -1079,7 +1083,7 @@ func (c *rbConv) rbCaseLabel(n *tree_sitter.Node) string {
 		return rbSymbolName(c.text(n))
 	case "integer", "float", "true", "false", "nil":
 		return rbContextValue(c.text(n))
-	case "identifier", "constant", "instance_variable", "global_variable", "scope_resolution":
+	case "constant", "scope_resolution":
 		if dotted := c.dotted(n); dotted != "?" {
 			return dotted
 		}
