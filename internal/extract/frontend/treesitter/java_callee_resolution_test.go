@@ -98,6 +98,39 @@ class JobClient {
 	}
 }
 
+// A receiver rooted at a class name may read a field the class INHERITS rather than declares:
+// Java resolves `Derived.FIELD` through the hierarchy, so the singleton a fetcher base
+// declares is the subclass's to name. The declaring class's field declaration is still what
+// states what the receiver holds — it is one base further up than the class spelled at the
+// call site.
+func TestJavaClassFieldReceiverResolvesAnInheritedSingleton(t *testing.T) {
+	g := javaLowered(t, "Fetcher.java", `class ArtifactFetcherBase {
+  public static final ArtifactFetcherBase INSTANCE = new HttpArtifactFetcher();
+
+  public Path fetch(String uri) {
+    return download(uri);
+  }
+
+  Path download(String uri) {
+    return null;
+  }
+}
+
+class HttpArtifactFetcher extends ArtifactFetcherBase {
+}
+
+class JobClient {
+  void run(String jarUri) {
+    HttpArtifactFetcher.INSTANCE.fetch(jarUri);
+  }
+}`)
+	param := javaNode(t, g, "code.Param", "name", "jarUri", "loc", "Fetcher.java:17")
+	sinkArg := javaNode(t, g, "code.Arg", "loc", "Fetcher.java:5")
+	if !javaFlows(t, g, param, sinkArg) {
+		t.Fatalf("jarUri did not reach the fetch body through the singleton field the named class inherits")
+	}
+}
+
 // A bare call to a method the enclosing class declares ABSTRACT runs one of the overriding
 // bodies, not the bodyless declaration: the arguments must reach the override's parameters,
 // or taint terminates at a declaration that holds no code. The dispatch is reach-only, so

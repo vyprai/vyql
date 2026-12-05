@@ -7354,16 +7354,19 @@ func (l *lowerer) resolveTargets(callee nir.Expr, sc *scope) ([]*funcInfo, bool)
 					}
 				}
 				// `Class.FIELD.method()` — the receiver roots at a CLASS NAME and reads one
-				// of that class's own declared fields: the singleton idiom
-				// (`HttpArtifactFetcher.INSTANCE.fetch(u)`). The field's declared type is
-				// the class's own statement of what the receiver holds (classFields, the
-				// same table the struct-field route above reads), so this is a declaration
-				// the scan owns rather than a guess — which matters because the root is
-				// neither a local the scope types nor the implicit receiver, so every other
-				// route on a member receiver, including the project-value guess below,
+				// of that class's declared fields: the singleton idiom
+				// (`HttpArtifactFetcher.INSTANCE.fetch(u)`), the field inherited from a base
+				// when the class named at the call site does not declare it itself
+				// (`DerivedFetcher.INSTANCE` with INSTANCE on the fetcher base), which is how
+				// Java resolves the name and what classFieldType walks. The field's declared
+				// type is the class's own statement of what the receiver holds (classFields,
+				// the same table the struct-field route above reads), so this is a
+				// declaration the scan owns rather than a guess — which matters because the
+				// root is neither a local the scope types nor the implicit receiver, so every
+				// other route on a member receiver, including the project-value guess below,
 				// refuses a class name by construction.
 				if cm, ok := l.classModule(root.ID, imports); ok {
-					if ft := l.classFields[cm+"::"+root.ID][qual.Attr]; ft != "" {
+					if ft := l.classFieldType(cm, root.ID, qual.Attr); ft != "" {
 						if fmod, ok := l.classModule(ft, imports); ok {
 							if targets, reachOnly, settled := l.resolveOnType([2]string{fmod, ft}, c.Attr); settled {
 								return targets, reachOnly
@@ -8099,6 +8102,48 @@ func (l *lowerer) resolveBaseMethods(modkey, class, method string) []*funcInfo {
 	}
 	walk(modkey, class, 0)
 	return out
+}
+
+// classFieldType is the declared type of one class field, as the class that DECLARES it
+// wrote it down. A field need not be declared on the class the call site spells: Java
+// resolves `Derived.FIELD` through the hierarchy, so a static singleton a base declares is
+// the subclass's to name (`DerivedFetcher.INSTANCE.fetch(u)` with INSTANCE on the fetcher
+// base). The walk is resolveBaseMethods' — nearest declaration first, so a base declaring
+// the field shadows whatever a higher ancestor declares, cycle-safe, cross-module by short
+// name — applied to classFields, the declaration table, rather than to methods.
+func (l *lowerer) classFieldType(modkey, cls, fld string) string {
+	if cls == "" || fld == "" {
+		return ""
+	}
+	visited := map[string]bool{}
+	var walk func(modkey, cls string, depth int) string
+	walk = func(modkey, cls string, depth int) string {
+		qual := modkey + "::" + cls
+		if visited[qual] || depth >= maxInheritedLookupDepth {
+			return ""
+		}
+		visited[qual] = true
+		if t := l.classFields[qual][fld]; t != "" {
+			return t
+		}
+		for _, base := range l.classBaseNames[qual] {
+			baseMod := modkey
+			if !l.classQual[modkey+"::"+base] {
+				mods := l.classDefs[base]
+				if len(mods) != 1 {
+					continue // base unknown or ambiguous by short name: nowhere to walk
+				}
+				for bm := range mods {
+					baseMod = bm
+				}
+			}
+			if t := walk(baseMod, base, depth+1); t != "" {
+				return t
+			}
+		}
+		return ""
+	}
+	return walk(modkey, cls, 0)
 }
 
 // classModule returns the module key a class name resolves to (ok=false if it
