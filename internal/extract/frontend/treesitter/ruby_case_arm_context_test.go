@@ -162,3 +162,118 @@ end
 		t.Fatalf("computed arm value was paired with its label; context=%q", ctx)
 	}
 }
+
+// An arm's value reaches the context across the two spellings that hide it from a
+// last-child read of the arm's body: a trailing comment on the value's own line
+// (`:view # read-only`) and an explicit `return`. Both state what the method hands
+// back for that label as plainly as the bare symbol does, and a `case` whose every
+// arm carries one would otherwise leave the dispatch unreadable again.
+func TestRubyCaseArmValueSurvivesATrailingCommentAndAnExplicitReturn(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hosts_controller_extensions.rb")
+	src := []byte(`module ForemanAnsible
+  module Api
+    module V2
+      module HostsControllerExtensions
+        def action_permission
+          case params[:action]
+          when 'play_roles'
+            :view # the ansible play endpoints
+          when 'import_roles' then return :edit
+          else
+            super # defer to the controller's own mapping
+          end
+        end
+      end
+    end
+  end
+end
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := treesitter.ExtractRuby([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contexts := rubyFunctionContexts(t, g)
+	ctx, ok := contexts["action_permission"]
+	if !ok {
+		t.Fatalf("analysis.function.context for action_permission not found: %#v", contexts)
+	}
+	for _, want := range []string{
+		"case_arm:play_roles=view",
+		"case_arm:import_roles=edit",
+		"case_else=super",
+	} {
+		if !strings.Contains(ctx, want) {
+			t.Fatalf("action_permission context missing %q; context=%q", want, ctx)
+		}
+	}
+}
+
+// The label side has to state a value the subject could equal. A `when` whose
+// pattern is computed (`when params[:action]`, `when 'q' + 'r'`) states no single
+// value, so it pairs with nothing -- a token built from its source text would carry
+// the expression's spelling rather than a value. A subjectless `case` is an if/elsif
+// chain rather than a dispatch on a value, so its arms name conditions and record
+// nothing either. A scoped constant is a value, and is spelled dotted the way every
+// other path-carrying token is.
+func TestRubyCaseArmLabelMustStateAValueAgainstASubject(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "reporting.rb")
+	src := []byte(`class Reporter
+  def verb_for(x)
+    case x
+    when Role::Admin then :view
+    when params[:action] then :edit
+    when 'q' + 'r' then :destroy
+    end
+  end
+
+  def gate
+    case
+    when admin?
+      :view
+    else
+      :edit
+    end
+  end
+end
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := treesitter.ExtractRuby([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contexts := rubyFunctionContexts(t, g)
+	verbs, ok := contexts["verb_for"]
+	if !ok {
+		t.Fatalf("analysis.function.context for verb_for not found: %#v", contexts)
+	}
+	if !strings.Contains(verbs, "case_arm:Role.Admin=view") {
+		t.Fatalf("verb_for context missing the scoped-constant arm; context=%q", verbs)
+	}
+	for _, refuse := range []string{"case_arm:params", "case_arm:q"} {
+		if strings.Contains(verbs, refuse) {
+			t.Fatalf("verb_for context carries a computed label %q; context=%q", refuse, verbs)
+		}
+	}
+	gate, ok := contexts["gate"]
+	if !ok {
+		t.Fatalf("analysis.function.context for gate not found: %#v", contexts)
+	}
+	if strings.Contains(gate, "case_arm:") || strings.Contains(gate, "case_else=") {
+		t.Fatalf("a subjectless `case` recorded arms as if it dispatched on a value; context=%q", gate)
+	}
+}
