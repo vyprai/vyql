@@ -169,6 +169,36 @@ struct FullyQualified {
 	}
 }
 
+// A schema that does not import the trait spells the derive path-qualified,
+// and its section headers are the same headers: the fact must not depend on
+// how the program chose to write the derive.
+func TestRustSerdeSectionAcceptsPathQualifiedDerive(t *testing.T) {
+	src := `
+use std::collections::BTreeMap;
+
+#[derive(serde::Deserialize)]
+struct Config {
+    filters: BTreeMap<String, String>,
+    plugin_map: BTreeMap<String, String>,
+}
+`
+	calls := analysisCalls(rustNirFor(t, src), "analysis.rust.serde_section")
+	if len(calls) != 2 {
+		t.Fatalf("expected two serde_section facts for the qualified derive, got %d: %v", len(calls), calls)
+	}
+	if !hasTokenValue(calls[0], "field:filters") && !hasTokenValue(calls[1], "field:filters") {
+		t.Fatalf("serde_section named the wrong fields: %v", calls)
+	}
+	// The dependency-map fact keeps the bare spelling it shipped with:
+	// plugin_map is exactly the field shape it reads, and under the qualified
+	// derive it stays quiet, so a shipped fact's recall did not move with
+	// this one.
+	dep := analysisCalls(rustNirFor(t, src), "analysis.rust.unvalidated_dependency_map_key_deserialization")
+	if len(dep) != 0 {
+		t.Fatalf("dependency-map fact fired without its own derive spelling: %v", dep)
+	}
+}
+
 func TestRustSectionMarkerWord(t *testing.T) {
 	cases := []struct {
 		raw    string

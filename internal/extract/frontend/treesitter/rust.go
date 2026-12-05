@@ -413,8 +413,13 @@ func (c *rsConv) rsStructFieldMetadataCall(n *tree_sitter.Node, structTokens, pe
 	// its own fact, at the declaration, because the half that needs it -- a
 	// substring search for a marker elsewhere in the program -- is usually in
 	// another module, and the pairing is made where the whole program is
-	// visible (the configmarker pass over the merged graph).
-	if rsContainsString(tokens, "derive:Deserialize") && rsMapTypedField(typ) {
+	// visible (the configmarker pass over the merged graph). The derive is
+	// read in either spelling -- `Deserialize` and `serde::Deserialize` --
+	// because a schema's section headers are what the fact is about, not how
+	// the program imported the trait. The dependency-map fact above keeps the
+	// bare spelling it shipped with; widening that one moves a reviewed fact
+	// and is not this change's to make.
+	if rsDerivesDeserialize(tokens) && rsMapTypedField(typ) {
 		out = append(out, c.rsAnalysisCall("analysis.rust.serde_section", "serde_section", loc,
 			"lang=rust", "field:"+name, "field_type:"+rustCompactText(typ)))
 	}
@@ -854,6 +859,16 @@ func rsMapTypedField(typ string) bool {
 	}
 	t = strings.TrimPrefix(t, "collections::")
 	return strings.HasPrefix(t, "BTreeMap<") || strings.HasPrefix(t, "HashMap<")
+}
+
+// rsDerivesDeserialize reports whether a struct's collected tokens carry the
+// Deserialize derive in either spelling: the bare `Deserialize` of a use'd
+// trait and the path-qualified `serde::Deserialize` of a program that did not
+// import it. rsDeriveTokens compacts the attribute before splitting it, so the
+// token is exactly one of these two strings.
+func rsDerivesDeserialize(tokens []string) bool {
+	return rsContainsString(tokens, "derive:Deserialize") ||
+		rsContainsString(tokens, "derive:serde::Deserialize")
 }
 
 func rsSerdeTokens(raw string) []string {
