@@ -233,6 +233,57 @@ end
 	}
 }
 
+// A destructured block parameter binds its inner names as locals too — |builder,
+// (name, argument)| reads `name` and `argument` as locals, never as implicit calls
+// on self. The call the paren-less lowering would invent for them is a call site no
+// source spells, one a binding can name and taint can enter, so the scope's local
+// set has to carry the names inside the parentheses the way it carries a flat one.
+func TestRubyDestructuredBlockParamInnerNamesAreLocals(t *testing.T) {
+	src := `class Chainable
+  def apply(operations)
+    operations.inject(self) do |builder, (name, argument)|
+      builder.public_send(name, argument)
+    end
+  end
+end
+`
+	file := "apply.rb"
+	g := rubyLowered(t, src, file)
+	for _, inner := range []string{"name", "argument"} {
+		if rubyHasCallAt(t, g, inner, rubyLineOf(t, src, "builder.public_send(name, argument)")) {
+			t.Errorf("%s is bound by the destructured block parameter but was lowered as a call", inner)
+		}
+	}
+
+	// The flat parameter beside the destructured one keeps what the block's iteration
+	// binding gives it: taint from the iterated collection still reaches the dispatch
+	// performed on it.
+	reachable, err := usg.BFS(g, rubyNodeID(t, g, "code.Param", "name", "operations", "func", "apply"), "FLOWS", 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reachable[rubyNodeID(t, g, "code.Call", "method", "public_send", "loc", file+":"+rubyLineOf(t, src, "builder.public_send"))] {
+		t.Fatal("the dispatch the block performs was not reached by taint from the iterated collection")
+	}
+}
+
+// A destructured parameter may nest — |(outer, (inner, last))| is parameters all the
+// way down — and every inner name is a name the block binds.
+func TestRubyNestedDestructuredBlockParamsAllBind(t *testing.T) {
+	src := `def run(list)
+  list.each do |(outer, (inner, last))|
+    Log.emit(outer, inner, last)
+  end
+end
+`
+	g := rubyLowered(t, src, "run.rb")
+	for _, inner := range []string{"outer", "inner", "last"} {
+		if rubyHasCallAt(t, g, inner, rubyLineOf(t, src, "Log.emit(outer, inner, last)")) {
+			t.Errorf("%s is bound by a nested destructured parameter but was lowered as a call", inner)
+		}
+	}
+}
+
 // A scope's locals are its own: an assignment inside a method does not make the same
 // spelling a local read at the class body around it, or inside a sibling method.
 func TestRubyLocalsDoNotEscapeTheirScope(t *testing.T) {

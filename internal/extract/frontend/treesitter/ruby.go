@@ -82,7 +82,10 @@ func (c *rbConv) rbBindParamLocals(n *tree_sitter.Node, set map[string]bool) {
 		switch c.kind(ch) {
 		case "identifier":
 			set[c.text(ch)] = true
-		case "left_assignment_list":
+		case "left_assignment_list", "destructured_parameter":
+			// |builder, (name, argument)| binds the inner names too, and they may
+			// nest; a local they are not is lowered as an implicit call, which is a
+			// call site no source spells.
 			c.rbBindTarget(ch, set)
 		default:
 			if nm := c.field(ch, "name"); nm != nil {
@@ -101,7 +104,7 @@ func (c *rbConv) rbBindTarget(n *tree_sitter.Node, set map[string]bool) {
 	switch c.kind(n) {
 	case "identifier":
 		set[c.text(n)] = true
-	case "left_assignment_list", "splat_parameter", "rest_assignment":
+	case "left_assignment_list", "splat_parameter", "rest_assignment", "destructured_parameter":
 		for _, ch := range c.namedChildren(n) {
 			c.rbBindTarget(ch, set)
 		}
