@@ -4365,7 +4365,12 @@ func (l *lowerer) stmt(s nir.Stmt, sc *scope) {
 		prev := l.curClass
 		l.curClass = st.Name
 		l.classNest = append(l.classNest, st.Name)
-		l.classContextAnalysisEvent(st.Loc, st.Name, st.Bases, l.classMemberContextTokens(st.Body))
+		// The class's own field annotations go in ahead of the member walk: a field is not a
+		// member the walk collects (it lowers to a bare assignment), and a class that declares
+		// no methods at all -- the shape an entity whose fields carry validation constraints
+		// usually takes -- would otherwise have no member evidence for them to ride on.
+		memberTokens := append(append([]string{}, st.FieldAnnotations...), l.classMemberContextTokens(st.Body)...)
+		l.classContextAnalysisEvent(st.Loc, st.Name, st.Bases, memberTokens)
 		l.block(st.Body, newScope())
 		l.classNest = l.classNest[:len(l.classNest)-1]
 		l.curClass = prev

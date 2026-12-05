@@ -743,6 +743,14 @@ func v2PresenceValuePrefix(field string) string {
 		return "instance_field_init:"
 	case "staticFieldInit":
 		return "static_field_init:"
+	// The annotations a class's own field declarations carry, and what each one's
+	// arguments say — the spelling a validation constraint on an entity field takes.
+	// Distinct from `annotation`/`annotationArg`, which are the tokens of the
+	// declaration the event itself belongs to (a method's or a class's own).
+	case "fieldAnnotation":
+		return "field_annotation:"
+	case "fieldAnnotationArg":
+		return "field_annotation_arg:"
 	case "functionModifier":
 		return "function_modifier:"
 	case "method":
