@@ -138,6 +138,7 @@ func (c *rsConv) stmtH(n *tree_sitter.Node, attrs []string) []nir.Stmt {
 		params := c.params(c.field(n, "parameters"))
 		paramTypes := c.paramTypes(c.field(n, "parameters"))
 		body := c.block(c.field(n, "body"))
+		body = append(body, c.rsMarkerSearchStmts(c.field(n, "body"))...)
 		body = append(body, c.rsFunctionContext(n)...)
 		body = append(body, c.rsTypeErasureMetadata(n)...)
 		body = append(body, c.rsRefcountedConversionMetadata(n)...)
@@ -379,6 +380,17 @@ func (c *rsConv) rsStructFieldMetadataCall(n *tree_sitter.Node, structTokens, pe
 		!rsContainsString(tokens, "serde_attr:deserialize_with") {
 		out = append(out, c.rsAnalysisCall("analysis.rust.unvalidated_dependency_map_key_deserialization",
 			"unvalidated_dependency_map_key_deserialization", loc,
+			"lang=rust", "field:"+name, "field_type:"+rustCompactText(typ)))
+	}
+	// A map-typed field of a Deserialize struct is a keyed table in the
+	// serialized form, so its name is a section header that format spells
+	// (`filters: BTreeMap<String, _>` is `[filters.<key>]` in TOML). Stated as
+	// its own fact, at the declaration, because the half that needs it -- a
+	// substring search for a marker elsewhere in the program -- is usually in
+	// another module, and the pairing is made where the whole program is
+	// visible (the configmarker pass over the merged graph).
+	if rsContainsString(tokens, "derive:Deserialize") && rsMapTypedField(typ) {
+		out = append(out, c.rsAnalysisCall("analysis.rust.serde_section", "serde_section", loc,
 			"lang=rust", "field:"+name, "field_type:"+rustCompactText(typ)))
 	}
 	if len(out) == 1 {
@@ -686,6 +698,137 @@ func (c *rsConv) rsReferencedGateNames(body *tree_sitter.Node) []string {
 	walk(body)
 	sort.Strings(found)
 	return found
+}
+
+// Bounds on the marker-search facts. A function with more distinct marker
+// searches than rsMarkerSitesLimit is generating text, not summarising a
+// config file, and the rest are data.
+const rsMarkerSitesLimit = 64
+
+// rsStringSearchMethods are &str's substring-search methods: the receiver's
+// content is searched for the argument. The receiver/argument split is what
+// makes a call one of these rather than a lookup -- a key lookup names what it
+// wants, a search scans for a spelling.
+var rsStringSearchMethods = map[string]bool{
+	"contains": true, "find": true, "rfind": true,
+	"matches": true, "rmatches": true,
+	"match_indices": true, "rmatch_indices": true,
+}
+
+// rsMarkerSearchStmts states, at each call site that searches a string for a
+// literal shaped like a config format's table header, the literal searched for
+// and the header's own name. This is the local half of a pairing whose other
+// half -- the section headers the program's deserializing schema declares --
+// is usually in another module, so it is stated here and joined where the whole
+// program is visible (the configmarker pass over the merged graph). The
+// literal's shape is
+// a lexical fact, not a judgement: `[`-led, a bare key, then a separator.
+func (c *rsConv) rsMarkerSearchStmts(body *tree_sitter.Node) []nir.Stmt {
+	var out []nir.Stmt
+	seen := map[string]bool{}
+	var walk func(*tree_sitter.Node)
+	walk = func(n *tree_sitter.Node) {
+		if n == nil || len(out) >= rsMarkerSitesLimit {
+			return
+		}
+		if c.kind(n) == "call_expression" {
+			if marker, word, ok := c.rsSearchSectionMarker(n); ok && !seen[marker] {
+				seen[marker] = true
+				loc := c.loc(n)
+				out = append(out, c.rsAnalysisCall("analysis.rust.marker_search", "marker_search", loc,
+					"lang=rust", "marker:"+marker, "marker_word:"+word))
+			}
+		}
+		for _, ch := range c.namedChildren(n) {
+			walk(ch)
+		}
+	}
+	walk(body)
+	return out
+}
+
+// rsSearchSectionMarker reads one call_expression: a substring-search method
+// whose first argument is a string literal the shape of a table header returns
+// that literal's value and the header's name.
+func (c *rsConv) rsSearchSectionMarker(n *tree_sitter.Node) (marker, word string, ok bool) {
+	fn := c.field(n, "function")
+	if fn == nil || c.kind(fn) != "field_expression" {
+		return "", "", false
+	}
+	if !rsStringSearchMethods[c.text(c.field(fn, "field"))] {
+		return "", "", false
+	}
+	args := c.field(n, "arguments")
+	if args == nil {
+		return "", "", false
+	}
+	for _, ch := range c.namedChildren(args) {
+		if c.kind(ch) != "string_literal" {
+			continue
+		}
+		marker, word, ok = rsSectionMarkerWord(c.text(ch))
+		return marker, word, ok
+	}
+	return "", "", false
+}
+
+// rsSectionMarkerWord reports whether a Rust string literal is shaped like a
+// config format's table header -- `[`-led, an optional second `[`, a bare key,
+// then a separator or the end -- and returns the value with its quotes off and
+// the key. A literal with escapes is refused: a header prefix is written plain.
+func rsSectionMarkerWord(raw string) (marker, word string, ok bool) {
+	if strings.Contains(raw, `\`) {
+		return "", "", false
+	}
+	value := rustStringValue(raw)
+	if len(value) < 2 || value[0] != '"' || value[len(value)-1] != '"' {
+		return "", "", false
+	}
+	body := value[1 : len(value)-1]
+	if strings.ContainsAny(body, "\"\n\r\t ") {
+		return "", "", false
+	}
+	if !strings.HasPrefix(body, "[") {
+		return "", "", false
+	}
+	key := strings.TrimPrefix(strings.TrimPrefix(body, "["), "[")
+	if i := strings.IndexAny(key, ".]"); i >= 0 {
+		key = key[:i]
+	}
+	if !rsBareConfigKey(key) {
+		return "", "", false
+	}
+	return body, key, true
+}
+
+// rsBareConfigKey reports whether s is a bare key as TOML spells one: letters,
+// digits, underscore and dash, and nothing else.
+func rsBareConfigKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// rsMapTypedField reports whether a declared field type is a map, which
+// serializes as a keyed table rather than a scalar. The std path prefixes are
+// stripped so a fully-qualified spelling reads the same as a bare one.
+func rsMapTypedField(typ string) bool {
+	t := rustCompactText(typ)
+	for _, prefix := range []string{"std::", "core::", "alloc::"} {
+		for strings.HasPrefix(t, prefix) {
+			t = strings.TrimPrefix(t, prefix)
+		}
+	}
+	t = strings.TrimPrefix(t, "collections::")
+	return strings.HasPrefix(t, "BTreeMap<") || strings.HasPrefix(t, "HashMap<")
 }
 
 func rsSerdeTokens(raw string) []string {

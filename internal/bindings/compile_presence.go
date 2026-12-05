@@ -707,6 +707,18 @@ func v2PresenceValuePrefix(field string) string {
 		return "gate_subcommand:"
 	case "gateOmission":
 		return "gate_omission:"
+	// The marker/schema pairing of analysis.rust.marker_schema: the literal a
+	// function searches a config blob for, its own table name, the section
+	// headers the program's deserializing schema declares, and the searched
+	// name when no declared section spells it.
+	case "marker":
+		return "marker:"
+	case "markerWord":
+		return "marker_word:"
+	case "sectionHeader":
+		return "section:"
+	case "sectionMismatch":
+		return "section_mismatch:"
 	case "instanceFieldInit":
 		return "instance_field_init:"
 	case "staticFieldInit":
