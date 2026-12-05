@@ -142,9 +142,17 @@ func (c *pyConv) imports(root *tree_sitter.Node) []nir.Import {
 			}
 		case "import_from_statement":
 			mod := c.field(n, "module_name")
+			// namedChildren and field mint distinct Go nodes for one CST node, so the
+			// module is skipped by identity rather than by pointer — comparing pointers
+			// never matched, and `from a.b import c` recorded the module itself as an
+			// imported symbol bound to b's last segment.
+			modID := uintptr(0)
+			if mod != nil {
+				modID = mod.Id()
+			}
 			modtxt := c.text(mod)
 			for _, ch := range c.namedChildren(n) {
-				if ch == mod {
+				if ch.Id() == modID {
 					continue
 				}
 				switch c.kind(ch) {

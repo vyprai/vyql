@@ -25,9 +25,115 @@ type rbConv struct {
 	root       string
 	file       string
 	visibility string
+	// strEnv holds the string values this file's `#{...}` interpolations can name,
+	// gathered before the body is converted so a regex literal that interpolates
+	// can be judged on the pattern its fragments assemble.
+	strEnv *rbStrEnv
 	// singletonSelf is set while converting the body of a `class << self` block, whose `def`s
 	// declare CLASS-level methods rather than instance methods of the enclosing class.
 	singletonSelf bool
+	// pendingBodies carries the statements of a block attached to a call lowered in
+	// EXPRESSION position (`parser = lambda { |src| … }`, `opts = { k: xs.map { … } }`):
+	// expr() cannot return statements, so call() queues them here and the statement being
+	// built drains them beside itself (see stmt). Statement position drains the same
+	// statements, so the block lowers alike wherever the call sits.
+	pendingBodies []nir.Stmt
+	// blockBodiesDone marks a call node whose block was already queued. A call node can be
+	// lowered twice (`if x = lambda { … }` lowers the assignment's right side once as the
+	// condition's value and once as the bound value); the body must lower once.
+	blockBodiesDone map[uintptr]bool
+	// locals names the local variables of the scope being converted (see rbScopeLocals).
+	// It is saved and restored around each scope's body the way visibility is, because the
+	// conversion is a depth-first walk of one tree and the scopes nest the same way.
+	locals map[string]bool
+}
+
+// rbScopeLocals collects the names a Ruby scope binds as local variables: its own
+// parameters, every assignment target in the body, block parameters, `for` targets and
+// `rescue => e` exception variables. Ruby binds a local for the WHOLE scope the moment an
+// assignment to it appears anywhere in it — a read that textually precedes the assignment
+// still reads the local, never a method — so the walk is order-free. A nested `def`,
+// `class` or `module` opens a scope of its own and is not descended into.
+func (c *rbConv) rbScopeLocals(params, body *tree_sitter.Node) map[string]bool {
+	set := map[string]bool{}
+	c.rbBindParamLocals(params, set)
+	var bind func(n *tree_sitter.Node)
+	bind = func(n *tree_sitter.Node) {
+		if n == nil {
+			return
+		}
+		switch c.kind(n) {
+		case "method", "singleton_method", "class", "module", "singleton_class":
+			return // a scope of its own, with its own locals
+		case "assignment", "operator_assignment":
+			c.rbBindTarget(c.field(n, "left"), set)
+		case "for":
+			c.rbBindTarget(c.field(n, "pattern"), set)
+		case "exception_variable":
+			for _, ch := range c.namedChildren(n) {
+				c.rbBindTarget(ch, set)
+			}
+		case "method_parameters", "block_parameters", "block_parameter", "parameters",
+			"lambda_parameters", "sub_parameters":
+			c.rbBindParamLocals(n, set)
+		}
+		for _, ch := range c.namedChildren(n) {
+			bind(ch)
+		}
+	}
+	bind(body)
+	return set
+}
+
+// rbBindParamLocals records every name a parameter list binds, including the spellings the
+// callable parameter list (params) leaves out — `**opts` and `&blk` bind locals a bare
+// read of which is a read of the local, not a call.
+func (c *rbConv) rbBindParamLocals(n *tree_sitter.Node, set map[string]bool) {
+	if n == nil {
+		return
+	}
+	for _, ch := range c.namedChildren(n) {
+		switch c.kind(ch) {
+		case "identifier":
+			set[c.text(ch)] = true
+		case "left_assignment_list":
+			c.rbBindTarget(ch, set)
+		case "destructured_parameter":
+			// |builder, (name, argument)| binds the inner names too (see
+			// paramIdentifiers); a local they are not is lowered as an implicit
+			// call, which strands the taint the block's join gave them.
+			for _, id := range c.paramIdentifiers(ch) {
+				set[id] = true
+			}
+		default:
+			if nm := c.field(ch, "name"); nm != nil {
+				set[c.text(nm)] = true
+			}
+		}
+	}
+}
+
+// rbBindTarget records an assignment target's name(s) — a plain name, a `*splat`, or one
+// element of an `a, b = …` list.
+func (c *rbConv) rbBindTarget(n *tree_sitter.Node, set map[string]bool) {
+	if n == nil {
+		return
+	}
+	switch c.kind(n) {
+	case "identifier":
+		set[c.text(n)] = true
+	case "left_assignment_list", "splat_parameter", "rest_assignment":
+		for _, ch := range c.namedChildren(n) {
+			c.rbBindTarget(ch, set)
+		}
+	}
+}
+
+// rbIsLocal reports whether the scope being converted binds name as a local variable.
+// Ruby resolves a bare identifier to the local when the scope has one and to a method call
+// on the implicit receiver when it does not.
+func (c *rbConv) rbIsLocal(name string) bool {
+	return name != "" && c.locals[name]
 }
 
 // ExtractRuby parses Ruby files into one NIR Program (all modules keyed "").
@@ -40,8 +146,18 @@ func ExtractRuby(files []string, root string) (nir.Program, error) {
 			ruby = append(ruby, f)
 		}
 	}
-	build := func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool) {
+	// newConv is the converter both the Ruby and the ERB paths build a module from: the same
+	// string environment and the same top-level locals, wherever the statements came from.
+	newConv := func(src []byte, rel string, tree *tree_sitter.Tree) *rbConv {
 		c := &rbConv{src: src, root: root, file: rel}
+		c.strEnv = c.rbBuildStrEnv(tree.RootNode())
+		// The file's top level is a scope too: a bare identifier there that nothing in it
+		// assigns is as much a method call as one inside a method body.
+		c.locals = c.rbScopeLocals(nil, tree.RootNode())
+		return c
+	}
+	build := func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool) {
+		c := newConv(src, rel, tree)
 		body := append(c.rubyModuleContext(tree.RootNode()), c.blockChildren(tree.RootNode())...)
 		body = append(body, c.regexBacktrackObservations(tree.RootNode())...)
 		return nir.Module{Key: "", File: rel, Body: body}, true
@@ -53,14 +169,14 @@ func ExtractRuby(files []string, root string) (nir.Program, error) {
 			return p
 		},
 		build)
-	mods = append(mods, parseERBModules(erb, root, build)...)
+	mods = append(mods, parseERBModules(erb, root, newConv)...)
 	return nir.Program{SelfName: "self", Modules: mods}, nil
 }
 
 func parseERBModules(
 	files []string,
 	root string,
-	build func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool),
+	newConv func(src []byte, rel string, tree *tree_sitter.Tree) *rbConv,
 ) []nir.Module {
 	if len(files) == 0 {
 		return nil
@@ -82,17 +198,111 @@ func parseERBModules(
 			parser.Close()
 			continue
 		}
-		m, good := build(code, f, relPath(root, f)+"#erb.rb", tree)
+		rel := relPath(root, f) + "#erb.rb"
+		c := newConv(code, rel, tree)
+		body := c.rubyModuleContext(tree.RootNode())
+		stmts := c.blockChildren(tree.RootNode())
+		stmts = append(stmts, c.regexBacktrackObservations(tree.RootNode())...)
 		tree.Close()
 		parser.Close()
-		if good {
-			m.Body = append(m.Body, erbUnescapedHrefInterpolationObservations(src, relPath(root, f)+"#erb.rb")...)
-			m.Body = append(m.Body, erbHTMLEscapedURLHrefObservations(src, relPath(root, f)+"#erb.rb")...)
-			m.Hash = contentHash(src)
-			out = append(out, m)
+		// A template inside the framework's view layout renders as part of the controller
+		// the layout names, so its statements lower as that controller's method (below).
+		if ctrl := rbViewControllerClass(rel); ctrl != "" && len(stmts) > 0 {
+			body = append(body, nir.FuncDef{
+				Name: rbViewMethodName(rel),
+				Recv: ctrl,
+				Body: stmts,
+				Loc:  rel + ":1",
+			})
+		} else {
+			body = append(body, stmts...)
 		}
+		body = append(body, erbUnescapedHrefInterpolationObservations(src, rel)...)
+		body = append(body, erbHTMLEscapedURLHrefObservations(src, rel)...)
+		out = append(out, nir.Module{Key: "", File: rel, Body: body, Hash: contentHash(src)})
 	}
 	return out
+}
+
+// rbViewControllerClass names the controller class a template renders from, by the layout
+// convention the framework resolves views with: `app/views/<controller path>/<action>…​.erb`
+// is what `<controller path>Controller` renders for that action, and rendering copies the
+// controller's instance variables into the view — the template's `@ivar` reads are reads of
+// storage the controller filled. "" for a template outside the layout (no `views/`
+// directory above it, or one sitting directly inside it), which stays a top-level module.
+func rbViewControllerClass(rel string) string {
+	if i := strings.Index(rel, "#"); i >= 0 {
+		rel = rel[:i] // the `#erb.rb` marker names the synthesized source, not the template
+	}
+	rel = strings.ReplaceAll(rel, "\\", "/")
+	vi := strings.LastIndex(rel, "/views/")
+	if vi < 0 {
+		return ""
+	}
+	// drop the template's own file name: the controller is named by the directories above it
+	rest := rel[vi+len("/views/"):]
+	si := strings.LastIndex(rest, "/")
+	if si <= 0 {
+		return ""
+	}
+	var parts []string
+	for _, seg := range strings.Split(rest[:si], "/") {
+		if seg == "" {
+			return ""
+		}
+		parts = append(parts, rbCamelize(seg))
+	}
+	return strings.Join(parts, "::") + "Controller"
+}
+
+// rbCamelize spells a snake_case path segment the way a class name is spelled: each
+// underscore-bound word capitalized, `_` dropped (`admin_links` → `AdminLinks`).
+func rbCamelize(seg string) string {
+	out := make([]byte, 0, len(seg))
+	up := true
+	for i := 0; i < len(seg); i++ {
+		ch := seg[i]
+		if ch == '_' {
+			up = true
+			continue
+		}
+		if up {
+			if ch >= 'a' && ch <= 'z' {
+				ch -= 'a' - 'A'
+			}
+			up = false
+		}
+		out = append(out, ch)
+	}
+	return string(out)
+}
+
+// rbViewMethodName names the synthetic method a template's statements lower inside: the
+// action the file spells (`show.html.erb` → `__view_show`), so two templates of one
+// controller keep their own bodies and no real method name is shadowed — nothing source
+// writes calls a name with the `__view_` prefix.
+func rbViewMethodName(rel string) string {
+	if i := strings.Index(rel, "#"); i >= 0 {
+		rel = rel[:i]
+	}
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		rel = rel[i+1:]
+	}
+	if i := strings.Index(rel, "."); i >= 0 {
+		rel = rel[:i]
+	}
+	var b strings.Builder
+	b.WriteString("__view_")
+	for i := 0; i < len(rel); i++ {
+		ch := rel[i]
+		switch {
+		case ch == '_', ch >= '0' && ch <= '9', ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z':
+			b.WriteByte(ch)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
 }
 
 var erbHrefInterpolationRe = regexp.MustCompile(`(?i)\bhref\s*=\s*["'][^"']*#\{([^}]*)\}`)
@@ -328,7 +538,23 @@ func rbBranchReturn(stmts []nir.Stmt) []nir.Stmt {
 	return stmts
 }
 
+// stmt lowers one statement and drains beside it whatever blocks its expressions queued:
+// a block attached to a call in expression position (a lambda or proc stored as a value)
+// has no statement position of its own, so its body lowers right after the statement that
+// holds the call. The snapshot keeps a nested statement — an inner body lowered while this
+// one is being built — draining only what its own expressions queued.
 func (c *rbConv) stmt(n *tree_sitter.Node) []nir.Stmt {
+	saved := c.pendingBodies
+	c.pendingBodies = nil
+	out := c.lowerStmt(n)
+	if len(c.pendingBodies) > 0 {
+		out = append(out, c.pendingBodies...)
+	}
+	c.pendingBodies = saved
+	return out
+}
+
+func (c *rbConv) lowerStmt(n *tree_sitter.Node) []nir.Stmt {
 	L := c.loc(n)
 	switch c.kind(n) {
 	case "method", "singleton_method":
@@ -336,6 +562,12 @@ func (c *rbConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 		name := c.text(c.field(n, "name"))
 		params := c.params(c.field(n, "parameters"))
 		out := c.rubyFunctionContext(n)
+		// The body's own locals — its parameters included — are what tells a bare
+		// identifier in it apart from a method call (see expr).
+		oldLocals := c.locals
+		c.locals = c.rbScopeLocals(c.field(n, "parameters"), body)
+		methodBody := c.rbMethodBody(body)
+		c.locals = oldLocals
 		// `def self.x` is a class-level method, and so is every `def` inside `class << self`.
 		// A class is free to declare an instance method of the same name; the two are
 		// different methods, and the flag is what keeps them apart downstream.
@@ -343,7 +575,7 @@ func (c *rbConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 			Name:         name,
 			Params:       params,
 			ParamEntries: c.rbParamEntries(name, params),
-			Body:         c.rbMethodBody(body),
+			Body:         methodBody,
 			Loc:          L,
 			Exported:     c.rubyExportedMethod(name),
 			Static:       c.kind(n) == "singleton_method" || c.singletonSelf,
@@ -357,7 +589,11 @@ func (c *rbConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 		// a class nested inside `class << self` declares ordinary instance methods of its own
 		oldSingleton := c.singletonSelf
 		c.singletonSelf = false
+		// a class body is a scope with its own locals; a method inside it opens another
+		oldLocals := c.locals
+		c.locals = c.rbScopeLocals(nil, c.field(n, "body"))
 		body := c.body(c.field(n, "body"))
+		c.locals = oldLocals
 		c.singletonSelf = oldSingleton
 		c.visibility = oldVisibility
 		out = append(out, nir.ClassDef{Name: c.text(c.field(n, "name")), Bases: bases, Body: body,
@@ -370,7 +606,11 @@ func (c *rbConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 		// `class << self` reopens the enclosing class's singleton class; `class << obj` reopens
 		// some other object's, which says nothing about the enclosing class's methods.
 		c.singletonSelf = c.kind(c.field(n, "value")) == "self"
+		// a `class << …` body is a scope with its own locals, like any other class body
+		oldLocals := c.locals
+		c.locals = c.rbScopeLocals(nil, c.field(n, "body"))
 		body := c.body(c.field(n, "body"))
+		c.locals = oldLocals
 		c.singletonSelf = oldSingleton
 		c.visibility = oldVisibility
 		return body
@@ -478,13 +718,12 @@ func (c *rbConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 		if d := c.rbReflectiveDispatchStmt(n); d != nil {
 			out := []nir.Stmt{d}
 			out = append(out, nir.ExprStmt{Value: c.expr(n)})
-			return append(out, c.callBlockStmts(n)...)
+			return out
 		}
 		// A call may carry a trailing block (`coll.each { |x| sink(x) }`, `lambda { |v| … }`).
-		// The block body was previously dropped, hiding sources/sinks inside it. Emit the call,
-		// then the block body inline (see callBlockStmts).
-		out := []nir.Stmt{nir.ExprStmt{Value: c.expr(n)}}
-		return append(out, c.callBlockStmts(n)...)
+		// The call lowers here as a statement; the block it carries is lowered by call() and
+		// drained beside this statement, wherever in the expression the call sits.
+		return []nir.Stmt{nir.ExprStmt{Value: c.expr(n)}}
 	case "binary":
 		// `bag[key] << v` appends into a container slot in place. The expression
 		// form keeps the taint-propagating Format, but in statement position that
@@ -697,6 +936,8 @@ func (c *rbConv) rbStructuredContextTokens(root *tree_sitter.Node, scope string)
 					add("selector:" + suffix)
 				}
 			}
+		case "case":
+			c.rbCaseArmTokens(n, add)
 		case "binary":
 			if expr := rbCompactText(c.text(n)); expr != "" {
 				add("expr:" + expr)
@@ -769,6 +1010,145 @@ func rbDottedSuffixes(path string) []string {
 		out = append(out, strings.Join(parts[i:], "."))
 	}
 	return out
+}
+
+// rbCaseArmTokens records what each arm of a `case` produces, keyed by the label the
+// arm matches on (`case_arm:play_roles=view`) and, for the arm with no label, by
+// itself (`case_else=super`).
+//
+// Ruby's `case` is an expression, so an arm's result expression is the value the
+// enclosing method returns when the subject equals that label. The switch lowering
+// records the arm's code -- a Const with no path, a Seq with path=__object_literal
+// -- but nothing that names which label produced which value, so a method that
+// dispatches on one value to pick another left no readable fact behind. The labels
+// were already present as `literal:` tokens; this is the pairing.
+//
+// A `case` with no subject (`case; when allowed? …`) is an if/elsif chain, not a
+// dispatch on a value: its arms name conditions, so `condition → value` is not a
+// statement the file makes and no token is recorded for one.
+func (c *rbConv) rbCaseArmTokens(n *tree_sitter.Node, add func(string)) {
+	if c.field(n, "value") == nil {
+		return
+	}
+	for _, ch := range c.namedChildren(n) {
+		switch c.kind(ch) {
+		case "when":
+			var labels []string
+			value := ""
+			for _, w := range c.namedChildren(ch) {
+				switch c.kind(w) {
+				case "pattern":
+					if k := c.namedChildren(w); len(k) > 0 {
+						if lab := c.rbCaseLabel(k[0]); lab != "" {
+							labels = append(labels, lab)
+						}
+					}
+				case "then":
+					value = c.rbArmValue(w)
+				}
+			}
+			if value == "" || len(labels) == 0 {
+				continue
+			}
+			for _, lab := range labels {
+				add("case_arm:" + lab + "=" + value)
+			}
+		case "else":
+			if value := c.rbArmValue(ch); value != "" {
+				add("case_else=" + value)
+			}
+		}
+	}
+}
+
+// rbCaseLabel is the label side of a `case_arm:` token: the value a `when` pattern
+// matches the subject against, spelled the way the file states it -- a constant
+// scoped as `Role::Admin` is dotted, as every other path-carrying token is. A
+// pattern that computes its label (`when 'q' + 'r'`, `when params[:action]`) states
+// no single value, so it names nothing: a token built from its source text would
+// carry the expression's spelling rather than a value any subject could equal.
+// A bare name is the same class: Ruby evaluates `when runner` -- a local, or a
+// method call spelled without parentheses -- and `when @mode` reads the variable,
+// so the subject equals whatever the name holds, never the name itself. A
+// constant is the one name that is the value it names.
+func (c *rbConv) rbCaseLabel(n *tree_sitter.Node) string {
+	switch c.kind(n) {
+	case "string":
+		return c.rbStringLiteral(n) // "" when interpolated: not a fixed value
+	case "regex":
+		if lit := rubyRegexPattern(c.text(n)); lit != "" {
+			return rbCompactText(lit)
+		}
+	case "simple_symbol", "hash_key_symbol":
+		return rbSymbolName(c.text(n))
+	case "integer", "float", "true", "false", "nil":
+		return rbContextValue(c.text(n))
+	case "constant", "scope_resolution":
+		if dotted := c.dotted(n); dotted != "?" {
+			return dotted
+		}
+	}
+	return ""
+}
+
+// rbArmValue is the value token of an arm's body: what the arm evaluates to. Ruby
+// takes the value from the body's LAST expression, so only that one is read, and
+// only the forms whose value the file itself states -- a symbol, a non-interpolated
+// string, a number, true/false/nil, a bare name or constant, and `super` for the arm
+// that defers to the superclass. An arm whose value is computed (a call, a
+// concatenation) yields nothing: the call is already in the context as `call_path:`,
+// and pairing it with a label would state that the method returns the call's result,
+// which the file does not say.
+func (c *rbConv) rbArmValue(body *tree_sitter.Node) string {
+	kids := c.namedChildren(body)
+	// A trailing comment is not an expression: `:view # read-only` puts the arm's
+	// value before it, so the last expression is the last child that is not one.
+	for len(kids) > 0 && c.kind(kids[len(kids)-1]) == "comment" {
+		kids = kids[:len(kids)-1]
+	}
+	if len(kids) == 0 {
+		return ""
+	}
+	last := kids[len(kids)-1]
+	// `return <value>` states this arm's result outright, wherever the `case` sits
+	// in the method: for this label the method hands back exactly that value.
+	if c.kind(last) == "return" || c.kind(last) == "return_statement" {
+		ret := c.namedChildren(last)
+		if len(ret) == 1 && c.kind(ret[0]) == "argument_list" {
+			ret = c.namedChildren(ret[0])
+		}
+		if len(ret) != 1 {
+			return ""
+		}
+		last = ret[0]
+	}
+	for c.kind(last) == "parenthesized_statements" {
+		if k := c.namedChildren(last); len(k) > 0 {
+			last = k[len(k)-1]
+		} else {
+			return ""
+		}
+	}
+	switch c.kind(last) {
+	case "simple_symbol", "hash_key_symbol":
+		return rbSymbolName(c.text(last))
+	case "string", "heredoc_body", "heredoc_content":
+		return c.rbStringLiteral(last) // "" when interpolated: not a fixed value
+	case "integer", "float", "true", "false", "nil":
+		return rbCompactText(c.text(last))
+	case "identifier", "constant", "instance_variable", "global_variable":
+		return c.text(last)
+	case "scope_resolution":
+		return strings.ReplaceAll(rbCompactText(c.text(last)), "::", ".")
+	case "super":
+		return "super"
+	}
+	return ""
+}
+
+// rbSymbolName is a symbol's bare name, either spelling of it: `:view` and `view:`.
+func rbSymbolName(raw string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(raw, ":"), ":")
 }
 
 func rbContextValue(raw string) string {
@@ -1156,7 +1536,18 @@ func (c *rbConv) expr(n *tree_sitter.Node) nir.Expr {
 	}
 	L := c.loc(n)
 	switch c.kind(n) {
-	case "identifier", "constant", "instance_variable", "global_variable":
+	case "identifier":
+		name := c.text(n)
+		if c.rbIsLocal(name) {
+			return nir.Name{ID: name, Loc: L}
+		}
+		// No local of that name is in scope, so Ruby calls the method of the body it is
+		// written in on the implicit self — the same call `path_info()` spells with
+		// parentheses. Lowering it as a name read instead strands the callee's return
+		// value: nothing at this site carries what the method produced, and the trace
+		// into the assignment reading it dead-ends at the callee's return.
+		return nir.Call{Callee: nir.Name{ID: name, Loc: L}, Path: name, Method: name, Loc: L}
+	case "constant", "instance_variable", "global_variable":
 		return nir.Name{ID: c.text(n), Loc: L}
 	case "nil":
 		return nir.Const{Loc: L}
@@ -1170,11 +1561,13 @@ func (c *rbConv) expr(n *tree_sitter.Node) nir.Expr {
 		return c.string(n, L)
 	case "heredoc_body", "heredoc_content":
 		return c.string(n, L)
+	case "subshell":
+		return c.subshell(n, L)
 	case "regex":
-		if rubyRegexMayBacktrack(c.text(n)) {
+		if raw, ok := c.rbRegexText(n); ok && rubyRegexMayBacktrack(raw) {
 			return nir.Call{
 				Callee: nir.Name{ID: "__regex.match", Loc: L},
-				Args:   []nir.Expr{nir.Const{Loc: L, Value: c.text(n)}},
+				Args:   []nir.Expr{nir.Const{Loc: L, Value: raw}},
 				Path:   "__regex.match",
 				Method: "match",
 				Loc:    L,
@@ -1255,14 +1648,300 @@ func (c *rbConv) keyName(n *tree_sitter.Node) string {
 	return strings.TrimSuffix(strings.TrimPrefix(t, ":"), ":")
 }
 
+// rbStrEnv holds the string values a file's `#{...}` interpolations can name,
+// gathered in document order before the body is converted: a local or constant
+// assigned a foldable string — a literal, or a `+` concatenation of foldables,
+// interpolations included — plus the assembled source text of every regex
+// literal whose interpolations all resolve. A name assigned two different
+// values is dropped rather than guessed at, and a fragment naming anything else
+// (a parameter, a call, a value another file defines) leaves its literal
+// unanalysed, exactly as it always was.
+type rbStrEnv struct {
+	vals  map[string]string  // bare local names, and constants by their dotted path
+	bad   map[string]bool    // names whose assignments disagree — not guessable
+	regex map[uintptr]string // a regex node's id -> its assembled source text
+}
+
+func (e *rbStrEnv) set(key, val string) {
+	if old, ok := e.vals[key]; ok {
+		if old != val {
+			delete(e.vals, key)
+			e.bad[key] = true
+		}
+		return
+	}
+	if !e.bad[key] {
+		e.vals[key] = val
+	}
+}
+
+// resolve looks a `#{...}` reference up the way Ruby looks a constant up: the
+// namespaces enclosing the reference, innermost first, then the name as
+// written. A name in the bad set resolves to nothing — which of its values the
+// interpolation takes is not in the file.
+func (e *rbStrEnv) resolve(ref, ns string) (string, bool) {
+	ref = strings.ReplaceAll(strings.TrimSpace(ref), ".", "::")
+	if ref == "" {
+		return "", false
+	}
+	var parts []string
+	if ns != "" {
+		parts = strings.Split(ns, "::")
+	}
+	for i := len(parts); i >= 0; i-- {
+		key := strings.Join(append(append([]string{}, parts[:i]...), ref), "::")
+		if v, ok := e.vals[key]; ok {
+			return v, true
+		}
+		if e.bad[key] {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// rbBuildStrEnv walks a file once, folding the assignments that pin a string
+// value to a name and splicing the regex literals whose interpolations every
+// such name covers. The namespace stack keys constants the way a reference
+// spells them: `ALPHA` inside Addressable::URI::CharacterClasses is stored under
+// its full path, so both `ALPHA` from a sibling and
+// `Addressable::URI::CharacterClasses::ALPHA` from anywhere resolve to it.
+func (c *rbConv) rbBuildStrEnv(root *tree_sitter.Node) *rbStrEnv {
+	env := &rbStrEnv{
+		vals:  map[string]string{},
+		bad:   map[string]bool{},
+		regex: map[uintptr]string{},
+	}
+	var walk func(n *tree_sitter.Node, ns string)
+	walk = func(n *tree_sitter.Node, ns string) {
+		if n == nil {
+			return
+		}
+		switch c.kind(n) {
+		case "class", "module":
+			if name := strings.ReplaceAll(c.text(c.field(n, "name")), ".", "::"); name != "" {
+				if ns != "" {
+					name = ns + "::" + name
+				}
+				ns = name
+			}
+		case "assignment":
+			right := c.field(n, "right")
+			if key := c.rbStrAssignKey(c.field(n, "left"), ns); key != "" && right != nil {
+				if v, ok := c.rbFoldStringExpr(right, env, ns); ok {
+					env.set(key, v)
+				}
+			}
+		case "regex":
+			if t := c.text(n); strings.Contains(t, "#{") {
+				if asm, ok := c.rbAssembleRegexText(t, env, ns); ok {
+					env.regex[n.Id()] = asm
+				}
+			}
+		}
+		for _, ch := range c.namedChildren(n) {
+			walk(ch, ns)
+		}
+	}
+	walk(root, "")
+	return env
+}
+
+// rbStrAssignKey names the slot an assignment writes for interpolation lookup:
+// a local by its own name, a constant by its path inside the namespace it is
+// declared in. Anything else — a subscript, an attribute — has no name an
+// interpolation can reach.
+func (c *rbConv) rbStrAssignKey(left *tree_sitter.Node, ns string) string {
+	if left == nil {
+		return ""
+	}
+	switch c.kind(left) {
+	case "identifier":
+		return c.text(left)
+	case "constant":
+		name := c.text(left)
+		if ns != "" {
+			name = ns + "::" + name
+		}
+		return name
+	case "scope_resolution":
+		if path := c.dotted(left); path != "" && path != "?" {
+			return strings.ReplaceAll(path, ".", "::")
+		}
+	}
+	return ""
+}
+
+// rbFoldStringExpr evaluates an expression to the string it must hold at
+// runtime — a literal, a `+` concatenation, a name the file pins — and reports
+// false for anything whose value is not fixed in the file: a call, a parameter,
+// a name the file never assigns.
+func (c *rbConv) rbFoldStringExpr(n *tree_sitter.Node, env *rbStrEnv, ns string) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+	switch c.kind(n) {
+	case "string":
+		return c.rbFoldStringLiteral(n, env, ns)
+	case "binary":
+		if c.text(c.field(n, "operator")) == "+" {
+			left, lok := c.rbFoldStringExpr(c.field(n, "left"), env, ns)
+			right, rok := c.rbFoldStringExpr(c.field(n, "right"), env, ns)
+			if lok && rok {
+				return left + right, true
+			}
+		}
+	case "identifier", "constant":
+		return env.resolve(c.text(n), ns)
+	case "scope_resolution":
+		if path := c.dotted(n); path != "" && path != "?" {
+			return env.resolve(path, ns)
+		}
+	case "parenthesized_statements":
+		if kids := c.namedChildren(n); len(kids) == 1 {
+			return c.rbFoldStringExpr(kids[0], env, ns)
+		}
+	}
+	return "", false
+}
+
+// rbFoldStringLiteral folds a string literal's source text to its runtime value:
+// the escape sequences Ruby itself folds, and `#{name}` interpolations resolved
+// against the values gathered so far. A literal interpolating something
+// unresolvable has no fixed value, and says so.
+func (c *rbConv) rbFoldStringLiteral(n *tree_sitter.Node, env *rbStrEnv, ns string) (string, bool) {
+	t := c.text(n)
+	if len(t) < 2 {
+		return "", false
+	}
+	quote := t[0]
+	if (quote != '"' && quote != '\'') || t[len(t)-1] != quote {
+		return "", false // a heredoc or %-literal: no delimiter pair to read between
+	}
+	body := t[1 : len(t)-1]
+	var b strings.Builder
+	b.Grow(len(body))
+	if quote == '\'' {
+		// A single-quoted string does not interpolate; only \\ and \' fold.
+		for i := 0; i < len(body); i++ {
+			if body[i] == '\\' && i+1 < len(body) && (body[i+1] == '\\' || body[i+1] == '\'') {
+				b.WriteByte(body[i+1])
+				i++
+				continue
+			}
+			b.WriteByte(body[i])
+		}
+		return b.String(), true
+	}
+	for i := 0; i < len(body); i++ {
+		switch {
+		case body[i] == '\\' && i+1 < len(body):
+			i++
+			switch body[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'r':
+				b.WriteByte('\r')
+			case 'f':
+				b.WriteByte('\f')
+			case 'v':
+				b.WriteByte('\v')
+			case 'a':
+				b.WriteByte('\a')
+			case 'b':
+				b.WriteByte('\b')
+			case 'e':
+				b.WriteByte(27)
+			case 's':
+				b.WriteByte(' ')
+			case '0':
+				b.WriteByte(0)
+			case '#', '\\', '\'', '"':
+				b.WriteByte(body[i])
+			default:
+				// An escape Ruby does not fold stands for itself: the regex
+				// escapes \d \w \. … keep their backslash.
+				b.WriteByte('\\')
+				b.WriteByte(body[i])
+			}
+		case strings.HasPrefix(body[i:], "#{"):
+			end := strings.IndexByte(body[i+2:], '}')
+			if end < 0 {
+				return "", false
+			}
+			v, ok := env.resolve(body[i+2:i+2+end], ns)
+			if !ok {
+				return "", false
+			}
+			b.WriteString(v)
+			i += 2 + end // the loop's i++ steps onto the closing brace
+		default:
+			b.WriteByte(body[i])
+		}
+	}
+	return b.String(), true
+}
+
+// rbAssembleRegexText splices an interpolated regex literal's source text into
+// the pattern the runtime compiles: each `#{name}` replaced by the value the
+// file pins to it, everything else — delimiters, flags, the escapes the regex
+// engine itself reads — carried verbatim. False when a fragment does not
+// resolve, in which case the literal keeps the skip it has always had.
+func (c *rbConv) rbAssembleRegexText(t string, env *rbStrEnv, ns string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(t))
+	for i := 0; i < len(t); i++ {
+		switch {
+		case t[i] == '\\' && i+1 < len(t):
+			b.WriteByte(t[i])
+			b.WriteByte(t[i+1])
+			i++
+		case strings.HasPrefix(t[i:], "#{"):
+			end := strings.IndexByte(t[i+2:], '}')
+			if end < 0 {
+				return "", false
+			}
+			v, ok := env.resolve(t[i+2:i+2+end], ns)
+			if !ok {
+				return "", false
+			}
+			b.WriteString(v)
+			i += 2 + end // the loop's i++ steps onto the closing brace
+		default:
+			b.WriteByte(t[i])
+		}
+	}
+	return b.String(), true
+}
+
+// rbRegexText returns the text a regex literal is judged on: the literal's own
+// source text, or — when that text interpolates — the pattern its fragments
+// assemble. False when an interpolated fragment does not resolve: the analysis
+// reads source text, and an unresolved fragment's quantifiers are not in it.
+func (c *rbConv) rbRegexText(n *tree_sitter.Node) (string, bool) {
+	t := c.text(n)
+	if !strings.Contains(t, "#{") {
+		return t, true
+	}
+	if c.strEnv != nil {
+		if asm, ok := c.strEnv.regex[n.Id()]; ok {
+			return asm, true
+		}
+	}
+	return "", false
+}
+
 // regexBacktrackObservations reports each regex literal the shared ambiguity
 // analysis flags as an analysis fact at the literal's own location, so the
 // definition-site catastrophic-regex arm — the one java.util.regex and re.*
 // patterns already report through — can judge it wherever the literal sits:
 // inline in a method body, or hoisted into a class- or module-level constant
 // the code applies far from the definition. A literal that interpolates
-// (`#{...}`) is skipped: the analysis reads the literal's source text, and an
-// interpolated fragment's quantifiers are not in it.
+// (`#{...}`) is judged on the pattern its fragments assemble, so a pattern put
+// together from the file's own string constants is evaluated for backtracking;
+// one whose fragment names nothing the file pins is skipped.
 func (c *rbConv) regexBacktrackObservations(root *tree_sitter.Node) []nir.Stmt {
 	var out []nir.Stmt
 	var walk func(n *tree_sitter.Node)
@@ -1270,15 +1949,17 @@ func (c *rbConv) regexBacktrackObservations(root *tree_sitter.Node) []nir.Stmt {
 		if n == nil {
 			return
 		}
-		if c.kind(n) == "regex" && !strings.Contains(c.text(n), "#{") && rubyRegexMayBacktrack(c.text(n)) {
-			loc := c.loc(n)
-			out = append(out, nir.ExprStmt{Value: nir.Call{
-				Callee: nir.Name{ID: "analysis.dos.catastrophic_regex", Loc: loc},
-				Args:   []nir.Expr{nir.Const{Loc: loc, Value: c.text(n)}},
-				Path:   "analysis.dos.catastrophic_regex",
-				Method: "catastrophic_regex",
-				Loc:    loc,
-			}})
+		if c.kind(n) == "regex" {
+			if raw, ok := c.rbRegexText(n); ok && rubyRegexMayBacktrack(raw) {
+				loc := c.loc(n)
+				out = append(out, nir.ExprStmt{Value: nir.Call{
+					Callee: nir.Name{ID: "analysis.dos.catastrophic_regex", Loc: loc},
+					Args:   []nir.Expr{nir.Const{Loc: loc, Value: raw}},
+					Path:   "analysis.dos.catastrophic_regex",
+					Method: "catastrophic_regex",
+					Loc:    loc,
+				}})
+			}
 		}
 		for _, ch := range c.namedChildren(n) {
 			walk(ch)
@@ -1375,7 +2056,30 @@ func (c *rbConv) string(n *tree_sitter.Node, L string) nir.Expr {
 	return nir.Const{Loc: L, Value: c.text(n)}
 }
 
+// subshell lowers a backtick or %x(…) shell-string literal — '`pdfinfo #{file}`' — to
+// the execution it performs: the operator is Kernel's backtick method, which takes the
+// command string and runs it through a shell, returning its stdout. Lowering it as just a
+// string value leaves no node a sink concept can attach to — taint followed into the
+// literal's interpolated parts arrives at a value nothing consumes — so it is lowered as
+// that call, with the literal lowered the way an ordinary string is (its interpolated
+// parts the command Format's parts) as the one argument, args[0] of the execution.
+func (c *rbConv) subshell(n *tree_sitter.Node, L string) nir.Expr {
+	return nir.Call{
+		Callee: nir.Name{ID: "Kernel.`", Loc: L},
+		Args:   []nir.Expr{c.string(n, L)},
+		Path:   "Kernel.`",
+		Method: "`",
+		Loc:    L,
+	}
+}
+
 func (c *rbConv) call(n *tree_sitter.Node, L string) nir.Expr {
+	// A trailing block is not an argument of the call — it is statements beside it. A call
+	// in statement position has always had its block lowered next to it; a call reaching
+	// this spot sits in EXPRESSION position (a lambda or proc stored as a value), so the
+	// block is queued here for the enclosing statement to drain. Without it the sink inside
+	// `parser = lambda { |src| … }` has no node in the graph at all.
+	c.queueBlockBody(n)
 	// `obj.send(:m, a)` runs `obj.m(a)`, and that is the call everything downstream
 	// keys on: resolution looks the method up by name, and a source or sink binding
 	// matches the API the code reaches, which is `m` and not `send`. The dispatch as
@@ -1387,6 +2091,25 @@ func (c *rbConv) call(n *tree_sitter.Node, L string) nir.Expr {
 	return c.callAsWritten(n, L)
 }
 
+// rbReceiver lowers the receiver of a member call. A bare identifier stays a name
+// read here even when the scope binds no local of that name — the one position
+// where the paren-less-call lowering (see expr) does not apply. The engine keys
+// its receiver routes on the root's shape: a name root with no recorded type
+// still reaches the unique-method-name fallback, while a call-result receiver
+// deliberately does not (a measured Java cost). The attr_reader spelling has no
+// `def` anywhere, so its call resolves to nothing and no result type exists —
+// lowering `coder.decode(x)` with a call receiver would strand the dispatch on a
+// route that refuses to guess, where the name receiver resolved `decode` through
+// the one method of that name. The value a paren-less call returns still flows at
+// every site that reads it as a value; the receiver root is the one place the
+// name is the machinery the callee is looked up by, not a value being consumed.
+func (c *rbConv) rbReceiver(recv *tree_sitter.Node) nir.Expr {
+	if recv != nil && c.kind(recv) == "identifier" {
+		return nir.Name{ID: c.text(recv), Loc: c.loc(recv)}
+	}
+	return c.expr(recv)
+}
+
 // callAsWritten lowers the call exactly as the source spells it.
 func (c *rbConv) callAsWritten(n *tree_sitter.Node, L string) nir.Expr {
 	recv := c.field(n, "receiver")
@@ -1396,7 +2119,7 @@ func (c *rbConv) callAsWritten(n *tree_sitter.Node, L string) nir.Expr {
 	if recv == nil {
 		callee = nir.Name{ID: orQ(method), Loc: L}
 	} else {
-		callee = nir.Attr{Base: c.expr(recv), Attr: orQ(method), Path: path, Loc: L}
+		callee = nir.Attr{Base: c.rbReceiver(recv), Attr: orQ(method), Path: path, Loc: L}
 	}
 	var args []nir.Expr
 	if al := c.field(n, "arguments"); al != nil {
@@ -1470,7 +2193,7 @@ func (c *rbConv) rbDirectDispatch(n *tree_sitter.Node, L string) (nir.Call, bool
 	path := name
 	if recv := c.field(n, "receiver"); recv != nil {
 		path = c.dotted(recv) + "." + name
-		callee = nir.Attr{Base: c.expr(recv), Attr: name, Path: path, Loc: L}
+		callee = nir.Attr{Base: c.rbReceiver(recv), Attr: name, Path: path, Loc: L}
 	} else {
 		callee = nir.Name{ID: name, Loc: L}
 	}
@@ -1505,8 +2228,29 @@ func (c *rbConv) callStmtWithExtraArg(n *tree_sitter.Node, extra nir.Expr) []nir
 		return c.stmt(n)
 	}
 	call.Args = append(call.Args, extra)
-	out := []nir.Stmt{nir.ExprStmt{Value: call}}
-	return append(out, c.callBlockStmts(n)...)
+	// This builds the statement directly rather than through stmt, so the block the call
+	// just queued (a heredoc call can carry one like any other) is drained here.
+	out := append([]nir.Stmt{nir.ExprStmt{Value: call}}, c.pendingBodies...)
+	c.pendingBodies = nil
+	return out
+}
+
+// queueBlockBody lowers the body of the block a call carries into the pending window, so
+// the statement being built emits it beside itself. call() reaches every call node in
+// expression position, and stmt() drains the window for a call in statement position, so
+// one call lowers one block body wherever it sits.
+func (c *rbConv) queueBlockBody(n *tree_sitter.Node) {
+	if !c.isRbCallNode(n) {
+		return
+	}
+	if c.blockBodiesDone == nil {
+		c.blockBodiesDone = make(map[uintptr]bool)
+	}
+	if c.blockBodiesDone[n.Id()] {
+		return
+	}
+	c.blockBodiesDone[n.Id()] = true
+	c.pendingBodies = append(c.pendingBodies, c.callBlockStmts(n)...)
 }
 
 // callBlockStmts lowers a trailing block on a call (`recv.each { |x| … }`, `lambda { |v| … }`)
@@ -1561,10 +2305,20 @@ func (c *rbConv) blockParams(blk *tree_sitter.Node) []string {
 	if bp == nil {
 		return nil
 	}
+	return c.paramIdentifiers(bp)
+}
+
+// paramIdentifiers collects the identifiers a parameter list binds, descending into
+// destructured parameters — |builder, (name, argument)| binds three names — which
+// may themselves nest: |a, (b, (c, d))| binds four.
+func (c *rbConv) paramIdentifiers(n *tree_sitter.Node) []string {
 	var out []string
-	for _, ch := range c.namedChildren(bp) {
-		if c.kind(ch) == "identifier" {
+	for _, ch := range c.namedChildren(n) {
+		switch c.kind(ch) {
+		case "identifier":
 			out = append(out, c.text(ch))
+		case "destructured_parameter":
+			out = append(out, c.paramIdentifiers(ch)...)
 		}
 	}
 	return out

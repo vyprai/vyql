@@ -1942,6 +1942,31 @@ binding fallbackGateOmitsSubcommand {
 	}
 }
 
+// A call's guard reaches a rule through one context field, and the callee rides
+// inside the value with the guard, so a predicate about a consult the function
+// makes unconditionally cannot be answered by a guarded one -- and a guard on
+// one callee cannot answer for a guard on another.
+func TestV2PresenceNodeCallGuardContextField(t *testing.T) {
+	sets, err := compileV2BindingsForTest(`
+module bindings.java.native;
+binding guardedConsult {
+  query pattern presenceNode where node.scope == "function" and node.context.callGuard contains "canReadFrom=!expandedProject.equals(project)"
+  emit issue code.AuthzReview at node
+}
+`)
+	if err != nil {
+		t.Fatalf("parser.ParseV2Definitions: %v", err)
+	}
+	flag := sets[0].Mappings[0].Flag
+	if flag.Scope != "function" || len(flag.Predicates) != 1 {
+		t.Fatalf("flag predicates wrong: %+v", flag)
+	}
+	got := flag.Predicates[0]
+	if got.Property != "tokens" || got.Op != "contains" || got.Values[0] != "call_guard:canReadFrom=!expandedProject.equals(project)" {
+		t.Fatalf("call_guard predicate wrong: got %+v", got)
+	}
+}
+
 // The C/C++ index observation reports the bound its guard was credited from,
 // which side of the access that comparison stands on, and the field access a
 // locally held index was computed from. A rule separating a guarded access
@@ -1985,6 +2010,36 @@ binding indexOrigin {
 	if got := review.Predicates[len(review.Predicates)-1]; got.Property != "tokens" || got.Op != "contains_any" ||
 		got.Values[0] != "bound=segment_.size()" || got.Values[1] != "bound=kBucketNum" {
 		t.Fatalf("bound predicate wrong: %+v", got)
+	}
+}
+
+// An augmented assignment has to be nameable separately from a plain one,
+// because the operator is the whole difference: `fillPool((size -= 0))`
+// collapses the count to one numeric read where `fillPool(size)` hands the
+// caller's value on as it arrived, and nothing on the taint path separates the
+// two. The family carries target, operator and value in one token, so a
+// predicate can name any of the three by substring -- and `augassign:` can
+// never answer for the plain `assign:` family or vice versa.
+func TestV2PresenceNodeAugAssignContextField(t *testing.T) {
+	sets, err := compileV2BindingsForTest(`
+module bindings.javascript.native;
+binding uncoercedDraw {
+  query pattern presenceNode where node.scope == "function" and node.context.language == "javascript" and node.context.callPath contains "crypto.randomFillSync" and not (node.context.augAssign contains "-=0") and not (node.context.augAssign contains "|=0")
+  emit issue code.PoolCountUncoercedReview at node
+}
+`)
+	if err != nil {
+		t.Fatalf("parser.ParseV2Definitions: %v", err)
+	}
+	flag := sets[0].Mappings[0].Flag
+	if flag.Scope != "function" || len(flag.Predicates) != 4 {
+		t.Fatalf("flag predicates wrong: %+v", flag)
+	}
+	if got := flag.Predicates[2]; got.Property != "tokens" || got.Op != "contains" || !got.Negative || got.Values[0] != "augassign:-=0" {
+		t.Fatalf("augAssign predicate wrong: %+v", got)
+	}
+	if got := flag.Predicates[3]; got.Property != "tokens" || got.Op != "contains" || !got.Negative || got.Values[0] != "augassign:|=0" {
+		t.Fatalf("second augAssign predicate wrong: %+v", got)
 	}
 }
 
@@ -2044,6 +2099,37 @@ binding delegatedSelector {
 	}
 	if got := flag.Predicates[1]; got.Property != "tokens" || got.Op != "exists" || got.Values[0] != "callee:" {
 		t.Fatalf("callee exists predicate wrong: %+v", got)
+	}
+}
+
+// A value-position `case` is a dispatch that picks a value, and the fact the frontend
+// carries for it pairs the label an arm matches on with the value that arm produces.
+// Both sides have to be nameable: the label alone only says the method dispatches on
+// it, and only the value side says what the dispatch hands back.
+func TestV2PresenceNodeCaseArmContextFields(t *testing.T) {
+	sets, err := compileV2BindingsForTest(`
+module bindings.ruby.native;
+binding readVerbOverride {
+  query pattern presenceNode where node.scope == "function" and node.context.functionName == "action_permission" and containsAny(node.context.caseArm, ["play_roles=view", "multiple_play_roles=view"]) and node.context.caseElse == "super"
+  emit issue code.AuthorizationReview at node
+}
+`)
+	if err != nil {
+		t.Fatalf("parser.ParseV2Definitions: %v", err)
+	}
+	flag := sets[0].Mappings[0].Flag
+	if flag.Scope != "function" || len(flag.Predicates) != 3 {
+		t.Fatalf("flag predicates wrong: %+v", flag)
+	}
+	if got := flag.Predicates[0]; got.Property != "tokens" || got.Op != "equals" || got.Values[0] != "function_name:action_permission" {
+		t.Fatalf("functionName predicate wrong: %+v", got)
+	}
+	if got := flag.Predicates[1]; got.Property != "tokens" || got.Op != "contains_any" ||
+		got.Values[0] != "case_arm:play_roles=view" || got.Values[1] != "case_arm:multiple_play_roles=view" {
+		t.Fatalf("caseArm predicate wrong: %+v", got)
+	}
+	if got := flag.Predicates[2]; got.Property != "tokens" || got.Op != "equals" || got.Values[0] != "case_else=super" {
+		t.Fatalf("caseElse predicate wrong: %+v", got)
 	}
 }
 
