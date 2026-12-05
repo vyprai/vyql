@@ -2,6 +2,7 @@ package treesitter
 
 import (
 	"bytes"
+	"sort"
 	"strings"
 
 	tree_sitter "github.com/tree-sitter/go-tree-sitter"
@@ -21,11 +22,24 @@ type rsConv struct {
 	// Drop impl makes, for the types declared in this file.
 	refcountDrops map[string]string
 	implSelfType  string // base type name of the impl block being walked
+	// implHeaderType and implHeaderTrait carry the impl block's own header --
+	// the type being implemented and, when the impl is for one, the trait --
+	// to the methods it declares (rsDeclaredTypeTokens).
+	implHeaderType  string
+	implHeaderTrait string
 	// siblings indexes the file's free-function bodies by name and calleeFacts
 	// memoises each helper's `callee:` facts, both for the one-hop delegated
 	// attribution (rsDelegatedContextTokens).
 	siblings    map[string]*tree_sitter.Node
 	calleeFacts map[string][]string
+	// commandGates holds the string members of every compile-time string-array
+	// const and static the file declares (name -> members), and
+	// rootSubcommands holds the command names the clap subcommand enum a
+	// #[derive(Parser)] struct in this file reaches through a
+	// #[command(subcommand)] field declares. Together they pair a gate array
+	// with the commands it could omit (rsCommandGateTokens).
+	commandGates    map[string][]string
+	rootSubcommands []string
 }
 
 // rsFormatMacros build a string from their arguments (taint-propagating).
@@ -45,6 +59,7 @@ func ExtractRust(files []string, root string) (nir.Program, error) {
 		func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool) {
 			c := &rsConv{src: src, file: rel, key: moduleKey(root, abs, ".rs")}
 			c.rsCollectRefcountDrops(tree.RootNode())
+			c.commandGates, c.rootSubcommands = c.rsCollectCommandGates(tree.RootNode())
 			c.siblings = c.rsSiblingFunctionBodies(tree.RootNode())
 			c.calleeFacts = map[string][]string{}
 			return nir.Module{Key: c.key, File: rel, Body: c.decls(tree.RootNode())}, true
@@ -127,8 +142,14 @@ func (c *rsConv) stmtH(n *tree_sitter.Node, attrs []string) []nir.Stmt {
 	case "function_item":
 		params := c.params(c.field(n, "parameters"))
 		paramTypes := c.paramTypes(c.field(n, "parameters"))
+		// A function nested in this one's body is not a method of the impl
+		// this one sits in, so the header must not cross into it.
+		outerType, outerTrait := c.implHeaderType, c.implHeaderTrait
+		c.implHeaderType, c.implHeaderTrait = "", ""
 		body := c.block(c.field(n, "body"))
+		c.implHeaderType, c.implHeaderTrait = outerType, outerTrait
 		body = append(body, c.rsFunctionContext(n)...)
+		body = append(body, c.rsDeclaredTypeEvent(n)...)
 		body = append(body, c.rsTypeErasureMetadata(n)...)
 		body = append(body, c.rsRefcountedConversionMetadata(n)...)
 		exported := false
@@ -148,8 +169,18 @@ func (c *rsConv) stmtH(n *tree_sitter.Node, attrs []string) []nir.Stmt {
 		// function_item case has no other way to reach that type.
 		outerSelf := c.implSelfType
 		c.implSelfType = lastSeg(c.dotted(c.field(n, "type")))
+		// The header is kept as written (compacted), so a method's facts can
+		// name the trait being implemented and the type -- with its lifetimes
+		// -- that the receiver is borrowed from.
+		outerType, outerTrait := c.implHeaderType, c.implHeaderTrait
+		c.implHeaderType = rustCompactText(c.text(c.field(n, "type")))
+		c.implHeaderTrait = ""
+		if tr := c.field(n, "trait"); tr != nil {
+			c.implHeaderTrait = rustCompactText(c.text(tr))
+		}
 		out = append(out, c.decls(c.field(n, "body"))...)
 		c.implSelfType = outerSelf
+		c.implHeaderType, c.implHeaderTrait = outerType, outerTrait
 		return out
 	case "mod_item", "trait_item":
 		return c.decls(c.field(n, "body"))
@@ -190,6 +221,10 @@ func (c *rsConv) stmtH(n *tree_sitter.Node, attrs []string) []nir.Stmt {
 		return []nir.Stmt{c.rsIf(n)}
 	case "match_expression":
 		return c.rsMatch(n, "")
+	case "return_expression":
+		// a block's tail `return x` with no semicolon is not wrapped in an
+		// expression_statement, so it arrives here directly.
+		return c.rsReturn(n)
 	case "block":
 		return c.block(n)
 	}
@@ -395,6 +430,287 @@ func rsDeriveTokens(raw string) []string {
 		}
 	}
 	return out
+}
+
+// Bounds on the command-gate pairing. A string array longer than
+// rsCommandGateMemberLimit is data, not a command-name gate, and an enum past
+// rsCommandGateSubcommandLimit stops contributing names, so one giant enum
+// cannot swell the context of every function that mentions the array.
+const (
+	rsCommandGateMemberLimit = 64
+	rsCommandGateSubcmdLimit = 128
+	rsCommandGateTokenLimit  = 384
+)
+
+// rsCollectCommandGates walks the file's items once and collects the two halves
+// of the command-gate pairing: the string members of every compile-time
+// string-array const and static the file declares, and the command names the
+// clap subcommand enum a #[derive(Parser)] struct in this file reaches through
+// a #[command(subcommand)] field declares. Only the enum the parser struct
+// names counts -- a binary's own command set -- so the nested enums a variant's
+// own #[command(subcommand)] field introduces stay out of the pairing. Both
+// halves are read from this file alone: extraction is content-addressed per
+// file, so a fact derived from another file's schema would be cached under this
+// file's key and go stale when only that file changed.
+func (c *rsConv) rsCollectCommandGates(root *tree_sitter.Node) (map[string][]string, []string) {
+	gates := map[string][]string{}
+	type subcommandEnum struct {
+		name     string
+		commands []string
+	}
+	var enums []subcommandEnum
+	byName := map[string]int{}
+	var parserEnums []string
+	var walkItems func(n *tree_sitter.Node)
+	walkItems = func(n *tree_sitter.Node) {
+		if n == nil {
+			return
+		}
+		var pending []string // compact attribute texts preceding the next item
+		for _, ch := range c.namedChildren(n) {
+			kind := c.kind(ch)
+			if kind == "attribute_item" {
+				pending = append(pending, rustCompactText(c.text(ch)))
+				continue
+			}
+			if kind == "line_comment" {
+				continue
+			}
+			switch kind {
+			case "const_item", "static_item":
+				name := c.text(orSelf(c.field(ch, "name"), ch))
+				if members := c.rsStringArrayMembers(c.field(ch, "value")); name != "" && len(members) > 0 {
+					gates[name] = members
+				}
+			case "struct_item":
+				if !rsAttrsDerive(pending, "Parser") {
+					break
+				}
+				// A #[command(subcommand)] field names the enum this struct
+				// dispatches to -- the file's own command set.
+				var fields []string
+				for _, fd := range c.namedChildren(orSelf(c.field(ch, "body"), ch)) {
+					switch c.kind(fd) {
+					case "attribute_item":
+						fields = append(fields, rustCompactText(c.text(fd)))
+					case "field_declaration":
+						if !rsAttrsCommandSubcommand(fields) {
+							fields = nil
+							continue
+						}
+						if typ := c.field(fd, "type"); typ != nil && c.kind(typ) == "type_identifier" {
+							parserEnums = append(parserEnums, c.text(typ))
+						}
+						fields = nil
+					default:
+						fields = nil
+					}
+				}
+			case "enum_item":
+				if !rsAttrsDerive(pending, "Subcommand") {
+					break
+				}
+				name := c.text(orSelf(c.field(ch, "name"), ch))
+				e := subcommandEnum{name: name}
+				var variantAttrs []string
+				for _, vr := range c.namedChildren(orSelf(c.field(ch, "body"), ch)) {
+					switch c.kind(vr) {
+					case "attribute_item":
+						variantAttrs = append(variantAttrs, rustCompactText(c.text(vr)))
+					case "enum_variant":
+						if len(e.commands) < rsCommandGateSubcmdLimit {
+							e.commands = append(e.commands, rsVariantCommandName(c.text(orSelf(c.field(vr, "name"), vr)), variantAttrs))
+						}
+						variantAttrs = nil
+					default:
+						variantAttrs = nil
+					}
+				}
+				if _, dup := byName[name]; !dup && name != "" {
+					byName[name] = len(enums)
+					enums = append(enums, e)
+				}
+			case "mod_item":
+				walkItems(c.field(ch, "body"))
+			}
+			pending = nil
+		}
+	}
+	walkItems(root)
+	var subcommands []string
+	for _, name := range parserEnums {
+		if i, ok := byName[name]; ok {
+			subcommands = append(subcommands, enums[i].commands...)
+		}
+	}
+	return gates, subcommands
+}
+
+// rsStringArrayMembers returns the unquoted members of a `[…]`/`&[…]` literal
+// whose elements are all string literals, and nil for anything else: an array
+// with a computed element is not a compile-time command-name array.
+func (c *rsConv) rsStringArrayMembers(v *tree_sitter.Node) []string {
+	if v == nil {
+		return nil
+	}
+	if c.kind(v) == "reference_expression" {
+		v = orSelf(c.field(v, "value"), v)
+	}
+	if v == nil || c.kind(v) != "array_expression" {
+		return nil
+	}
+	var out []string
+	for _, ch := range c.namedChildren(v) {
+		if c.kind(ch) == "line_comment" {
+			continue
+		}
+		if c.kind(ch) != "string_literal" || len(out) >= rsCommandGateMemberLimit {
+			return nil
+		}
+		out = append(out, strings.Trim(rustStringValue(c.text(ch)), `"`))
+	}
+	return out
+}
+
+// rsAttrsDerive reports whether any of an item's preceding attribute texts
+// carries the named #[derive(...)] trait.
+func rsAttrsDerive(attrs []string, trait string) bool {
+	for _, a := range attrs {
+		for _, tok := range rsDeriveTokens(a) {
+			if tok == "derive:"+trait {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rsAttrsCommandSubcommand reports whether any attribute text is clap's
+// #[command(subcommand)] spelling.
+func rsAttrsCommandSubcommand(attrs []string) bool {
+	for _, a := range attrs {
+		if a == "#[command(subcommand)]" || strings.HasPrefix(a, "#[command(subcommand,") {
+			return true
+		}
+	}
+	return false
+}
+
+// rsVariantCommandName spells an enum variant the way the subcommand derive
+// names its command: an explicit #[command(name = "…")] wins, and otherwise the
+// variant identifier's kebab-case form (the derive's documented default).
+func rsVariantCommandName(variant string, attrs []string) string {
+	for _, a := range attrs {
+		rest, ok := strings.CutPrefix(a, "#[command(name=")
+		if !ok || !strings.HasSuffix(rest, ")]") {
+			continue
+		}
+		rest = strings.TrimSuffix(rest, ")]")
+		if len(rest) >= 2 && rest[0] == '"' && rest[len(rest)-1] == '"' && rest[1:len(rest)-1] != "" {
+			return rest[1 : len(rest)-1]
+		}
+	}
+	return rustKebabCase(variant)
+}
+
+// rustKebabCase inserts a dash at each word boundary of a camel- or
+// Pascal-case identifier and lowercases it: before an uppercase rune that
+// follows a lowercase rune or digit, or that ends an acronym run followed by a
+// lowercase rune. Runes outside ASCII pass through unchanged.
+func rustKebabCase(name string) string {
+	var b strings.Builder
+	b.Grow(len(name) + 4)
+	runes := []rune(name)
+	for i, r := range runes {
+		if r >= 'A' && r <= 'Z' && i > 0 {
+			prev := runes[i-1]
+			next := rune(0)
+			if i+1 < len(runes) {
+				next = runes[i+1]
+			}
+			lower := func(x rune) bool { return x >= 'a' && x <= 'z' }
+			digit := func(x rune) bool { return x >= '0' && x <= '9' }
+			upper := func(x rune) bool { return x >= 'A' && x <= 'Z' }
+			if lower(prev) || digit(prev) || (upper(prev) && lower(next)) {
+				b.WriteByte('-')
+			}
+		}
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// rsCommandGateTokens pairs each compile-time command-name array this function
+// references with the commands the file's root clap subcommand enum declares:
+// the array's own entries, the declared commands, and the declared commands the
+// array omits. The omission is stated, not judged -- whether an omitted command
+// should have been gated is a rule's decision.
+func (c *rsConv) rsCommandGateTokens(body *tree_sitter.Node) []string {
+	if len(c.commandGates) == 0 || len(c.rootSubcommands) == 0 {
+		return nil
+	}
+	referenced := c.rsReferencedGateNames(body)
+	if len(referenced) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(tok string) {
+		if tok == "" || seen[tok] || len(out) >= rsCommandGateTokenLimit {
+			return
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+	for _, name := range referenced {
+		gated := map[string]bool{}
+		for _, m := range c.commandGates[name] {
+			gated[m] = true
+		}
+		add("gate_array:" + name)
+		for _, m := range c.commandGates[name] {
+			add("gate_entry:" + m)
+		}
+		for _, sc := range c.rootSubcommands {
+			add("gate_subcommand:" + sc)
+			if !gated[sc] {
+				add("gate_omission:" + sc)
+			}
+		}
+	}
+	return out
+}
+
+// rsReferencedGateNames returns, sorted, the gate arrays whose names appear as
+// identifiers in the body -- the arrays this function reads.
+func (c *rsConv) rsReferencedGateNames(body *tree_sitter.Node) []string {
+	remaining := make(map[string]bool, len(c.commandGates))
+	for name := range c.commandGates {
+		remaining[name] = true
+	}
+	var found []string
+	var walk func(*tree_sitter.Node)
+	walk = func(n *tree_sitter.Node) {
+		if n == nil || len(remaining) == 0 {
+			return
+		}
+		if c.kind(n) == "identifier" {
+			if remaining[c.text(n)] {
+				delete(remaining, c.text(n))
+				found = append(found, c.text(n))
+			}
+			return
+		}
+		for _, ch := range c.namedChildren(n) {
+			walk(ch)
+		}
+	}
+	walk(body)
+	sort.Strings(found)
+	return found
 }
 
 func rsSerdeTokens(raw string) []string {
@@ -1260,6 +1576,9 @@ func (c *rsConv) rsFunctionContext(fn *tree_sitter.Node) []nir.Stmt {
 	for _, tok := range c.rsStructuredContextTokens(body) {
 		args = append(args, nir.Const{Loc: loc, Value: tok})
 	}
+	for _, tok := range c.rsCommandGateTokens(body) {
+		args = append(args, nir.Const{Loc: loc, Value: tok})
+	}
 	for _, tok := range c.rsDelegatedContextTokens(fn, body) {
 		args = append(args, nir.Const{Loc: loc, Value: tok})
 	}
@@ -1297,6 +1616,108 @@ func (c *rsConv) rsExternAbi(fn *tree_sitter.Node) string {
 		}
 	}
 	return ""
+}
+
+// rsDeclaredTypeEvent lowers a function's declaration types to their own
+// analysis.rust.signature presence node, separate from the
+// analysis.function.context event the body feeds.
+//
+// The separation is not cosmetic. A Rust type is full of angle brackets, and
+// shipped bindings use a bare `<` or `>` in the function context's tokens as
+// the carrier of "a comparison exists in this body" -- the bounds check an
+// Index impl owes its contract has no structured token, so the character is
+// the only witness (bindings/rust/index_operator_without_bounds_check.vyql).
+// Declaration types on that node would satisfy the negation for every generic
+// impl in the corpus and unfire the check. On their own node the types reach
+// the data layer without rewriting what any body-scoped predicate reads, the
+// same way delegated `callee:` facts stay keyed apart from a function's own.
+func (c *rsConv) rsDeclaredTypeEvent(fn *tree_sitter.Node) []nir.Stmt {
+	tokens := c.rsDeclaredTypeTokens(fn)
+	if len(tokens) == 0 {
+		return nil
+	}
+	loc := c.loc(fn)
+	path := "analysis.rust.signature"
+	args := []nir.Expr{
+		nir.Const{Loc: loc, Value: "lang=rust"},
+		nir.Const{Loc: loc, Value: "name=" + c.text(c.field(fn, "name"))},
+	}
+	for _, tok := range tokens {
+		args = append(args, nir.Const{Loc: loc, Value: tok})
+	}
+	return []nir.Stmt{nir.ExprStmt{Value: nir.Call{
+		Callee: nir.Name{ID: path, Loc: loc},
+		Args:   args,
+		Path:   path,
+		Method: "signature",
+		Loc:    loc,
+	}}}
+}
+
+// rsDeclaredTypeTokens records what a function's declaration itself says about
+// types: the return type after the arrow, each value parameter's declared type,
+// the self receiver's spelling, and -- for a method -- the impl header it sits
+// in, the type being implemented and the trait when the impl is for one.
+//
+// The body-derived facts (rsStructuredContextTokens) say what a function does;
+// none of them can say what it is handed or hands back, because a type lives in
+// the signature, not the body. A weakness whose vulnerable and fixed spellings
+// differ only in types -- items typed by the impl's lifetime rather than the
+// receiver borrow, an owning Iterator declaration over a lending accessor --
+// is invisible at the data layer without these: the two bodies read the same.
+//
+// Types are compacted (whitespace dropped) so a rustfmt line break inside a
+// long generic cannot split one spelling into two. The receiver's spelling is
+// the whole fact: `&self`, `&mut self`, `self` and a typed `self: Pin<&mut
+// Self>` are the four borrow shapes a method can offer, and which one it is
+// decides what the language itself guarantees about the value behind it.
+func (c *rsConv) rsDeclaredTypeTokens(fn *tree_sitter.Node) []string {
+	var out []string
+	add := func(tok string) {
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	if rt := c.field(fn, "return_type"); rt != nil {
+		add("return_type:" + rustCompactText(c.text(rt)))
+	}
+	if params := c.field(fn, "parameters"); params != nil {
+		// The index counts value parameters only, matching params() -- self is
+		// not a parameter to a Rust caller's eye, and Params omits it too.
+		i := 0
+		for _, ch := range c.namedChildren(params) {
+			switch c.kind(ch) {
+			case "self_parameter":
+				add("receiver:" + rustCompactText(c.text(ch)))
+			case "parameter":
+				pat := c.field(ch, "pattern")
+				if pat != nil && c.kind(pat) == "self" {
+					// `self: Pin<&mut Self>` -- a typed receiver is spelled as
+					// a parameter whose pattern is the self keyword; its
+					// declared type is the receiver type.
+					add("receiver:" + rustCompactText(c.text(c.field(ch, "type"))))
+					continue
+				}
+				name := c.patName(pat)
+				if name == "" {
+					continue
+				}
+				add("param_name:" + name)
+				add("param_index:" + itoa(i))
+				if typ := c.field(ch, "type"); typ != nil {
+					add("param_type:" + rustCompactText(c.text(typ)))
+				}
+				i++
+			}
+		}
+	}
+	if c.implHeaderType != "" {
+		add("impl_type:" + c.implHeaderType)
+	}
+	if c.implHeaderTrait != "" {
+		add("impl_trait:" + c.implHeaderTrait)
+	}
+	return dedupeStrings(out)
 }
 
 func (c *rsConv) rsStructuredContextTokens(root *tree_sitter.Node) []string {
@@ -1818,6 +2239,8 @@ func (c *rsConv) exprStmt(inner *tree_sitter.Node) []nir.Stmt {
 		return []nir.Stmt{c.rsIf(inner)}
 	case "match_expression":
 		return c.rsMatch(inner, "")
+	case "return_expression":
+		return c.rsReturn(inner)
 	}
 	if c.kind(inner) == "assignment_expression" {
 		left := c.field(inner, "left")
@@ -1828,6 +2251,25 @@ func (c *rsConv) exprStmt(inner *tree_sitter.Node) []nir.Stmt {
 		return []nir.Stmt{nir.ExprStmt{Value: right}}
 	}
 	return []nir.Stmt{nir.ExprStmt{Value: c.expr(inner)}}
+}
+
+// rsReturn lowers `return expr;`. The operand keeps its place in the body — its calls are
+// lowered as the expression it is — and the return itself becomes a BARE nir.Return,
+// because what the graph needs from a Rust `return` is the control fact, not the value: a
+// return written inside a branch ends the function there, which is what the exit marker
+// the lowering records says and what solvers.Dominates and PostDominatesCovered read to
+// tell a branch that leaves from one that falls through. Routing the operand through
+// nir.Return would ALSO flow it into the function's result node, and no Rust value reaches
+// that node today — a block's tail expression does not either — so it would make
+// `return x;` and `x` disagree about whether a caller sees the value for no reason this
+// needs. rsResultExprs is the pass that does read return operands, for the refcount
+// escape analysis.
+func (c *rsConv) rsReturn(n *tree_sitter.Node) []nir.Stmt {
+	var out []nir.Stmt
+	if kids := c.namedChildren(n); len(kids) > 0 {
+		out = append(out, nir.ExprStmt{Value: c.expr(kids[0])})
+	}
+	return append(out, nir.Return{})
 }
 
 func (c *rsConv) block(block *tree_sitter.Node) []nir.Stmt {
