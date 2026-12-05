@@ -1765,3 +1765,199 @@ public class Group {
 		}
 	}
 }
+
+// The shape rank 3788's fix takes: the two revisions of novel-plus's User
+// entity differ ONLY in field annotations -- the fix adds
+// `@Pattern(groups = {UpdateGroup.class}, regexp = "...")` to nickName -- so
+// the pair separates through the field-annotation channel or not at all. The
+// subtlety this pins: the vulnerable revision is NOT annotation-free. Its
+// username already carries a @Pattern (for AddGroup), and id's @Null lists
+// UpdateGroup among its groups, so neither the annotation's name nor "some arg
+// mentions UpdateGroup" separates the revisions. What does is a @Pattern whose
+// own groups name UpdateGroup -- the token a binding that judges the
+// update-bound field is written against.
+func TestJavaFieldAnnotationSeparatesUpdateGroupPatternRevisions(t *testing.T) {
+	const vulnerable = `package com.java2nb.novel.entity;
+
+import javax.annotation.Generated;
+import javax.validation.constraints.*;
+
+public class User {
+
+    @Null(groups = {AddGroup.class, UpdateGroup.class})
+    @Generated("MyBatisGenerator")
+    private Long id;
+
+    @NotBlank(groups = {AddGroup.class}, message = "phone required")
+    @Pattern(groups = {AddGroup.class}, regexp = "^1[3-9][0-9]{9}$", message = "bad phone")
+    @Generated("MyBatisGenerator")
+    private String username;
+
+    @Null(groups = {AddGroup.class})
+    @Generated("MyBatisGenerator")
+    private String nickName;
+
+    @Generated("MyBatisGenerator")
+    public String getNickName() {
+        return nickName;
+    }
+
+    @Generated("MyBatisGenerator")
+    public void setNickName(String nickName) {
+        this.nickName = nickName;
+    }
+}`
+	// the fix's own constraint, braces, line break and all: the fix commit
+	// writes `@Pattern(groups = {\n UpdateGroup.class}, regexp = ...)`.
+	const fixed = `package com.java2nb.novel.entity;
+
+import javax.annotation.Generated;
+import javax.validation.constraints.*;
+
+public class User {
+
+    @Null(groups = {AddGroup.class, UpdateGroup.class})
+    @Generated("MyBatisGenerator")
+    private Long id;
+
+    @NotBlank(groups = {AddGroup.class}, message = "phone required")
+    @Pattern(groups = {AddGroup.class}, regexp = "^1[3-9][0-9]{9}$", message = "bad phone")
+    @Generated("MyBatisGenerator")
+    private String username;
+
+    @Null(groups = {AddGroup.class})
+    @Pattern(groups = {
+        UpdateGroup.class}, regexp = "[一-龥A-Za-z0-9_]{1,20}", message = "bad nickname")
+    @Generated("MyBatisGenerator")
+    private String nickName;
+
+    @Generated("MyBatisGenerator")
+    public String getNickName() {
+        return nickName;
+    }
+
+    @Generated("MyBatisGenerator")
+    public void setNickName(String nickName) {
+        this.nickName = nickName;
+    }
+}`
+
+	has := func(toks []string, want string) bool {
+		for _, tok := range toks {
+			if tok == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// contexts lowers src and returns the User class-context event's tokens and
+	// the setNickName function context's tokens: the two scopes a binding
+	// judges the entity from.
+	contexts := func(t *testing.T, src string) (class, setter []string) {
+		t.Helper()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "User.java")
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prog, err := treesitter.ExtractJava([]string{path}, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := lowering.Lower(prog, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes, err := g.AllNodes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range nodes {
+			if n.Type != "code.Call" {
+				continue
+			}
+			toks := strings.Split(n.Prop("str_args"), "\x00")
+			switch {
+			case n.Prop("callee_path") == "analysis.class.context" && len(toks) > 0 && toks[0] == "class_name:User":
+				class = toks
+			case n.Prop("callee_path") == "analysis.function.context" && has(toks, "function_name:setNickName"):
+				setter = toks
+			}
+		}
+		if class == nil {
+			t.Fatal("no class-context event for User")
+		}
+		if setter == nil {
+			t.Fatal("no function-context event for setNickName")
+		}
+		return class, setter
+	}
+
+	hasPatternArgNamingUpdateGroup := func(toks []string) bool {
+		for _, tok := range toks {
+			if strings.HasPrefix(tok, "field_annotation_arg:Pattern:") &&
+				strings.Contains(tok, "UpdateGroup.class") {
+				return true
+			}
+		}
+		return false
+	}
+
+	vulnClass, vulnSetter := contexts(t, vulnerable)
+	fixClass, fixSetter := contexts(t, fixed)
+
+	// the discriminator: only the fix constrains a field with a Pattern for
+	// the update group, and both scopes can read it
+	for _, tc := range []struct {
+		what string
+		vuln []string
+		fix  []string
+	}{
+		{"class context", vulnClass, fixClass},
+		{"setNickName context", vulnSetter, fixSetter},
+	} {
+		if hasPatternArgNamingUpdateGroup(tc.vuln) {
+			t.Errorf("%s: the vulnerable revision already carries an UpdateGroup @Pattern arg: %q",
+				tc.what, tc.vuln)
+		}
+		if !hasPatternArgNamingUpdateGroup(tc.fix) {
+			t.Errorf("%s: the fixed revision lacks the UpdateGroup @Pattern arg: %q", tc.what, tc.fix)
+		}
+	}
+	// the fix's own spelling, recorded compactly: braces and the line break
+	// inside the groups initializer collapse to the one token
+	if !has(fixClass, "field_annotation_arg:Pattern:groups={UpdateGroup.class}") {
+		t.Errorf("the fixed class context lacks the fix's own groups token: %q", fixClass)
+	}
+
+	// what the fix leaves alone reads identically on both revisions, so the
+	// annotations the entity already had do not silently change meaning
+	for _, want := range []string{
+		"field_annotation:Pattern", // username's, AddGroup-only
+		"field_annotation:Null",
+		"field_annotation:NotBlank",
+		"field_annotation:Generated",
+		`field_annotation_arg:Pattern:groups={AddGroup.class}`,
+	} {
+		if !has(vulnClass, want) || !has(fixClass, want) {
+			t.Errorf("annotation the fix leaves alone (%q) is not on both revisions: vuln %q fix %q",
+				want, vulnClass, fixClass)
+		}
+	}
+
+	// and nothing BUT the field-annotation evidence differs between the two
+	// revisions' class contexts -- the channel is the whole of the separation
+	vulnSet := map[string]bool{}
+	for _, tok := range vulnClass {
+		vulnSet[tok] = true
+	}
+	for _, tok := range fixClass {
+		if vulnSet[tok] {
+			continue
+		}
+		if !strings.HasPrefix(tok, "field_annotation") {
+			t.Errorf("the revisions differ beyond field annotations (%q), so something else moved", tok)
+		}
+	}
+}
