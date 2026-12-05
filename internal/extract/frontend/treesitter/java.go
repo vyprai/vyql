@@ -236,7 +236,8 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 		contextTokens = append(contextTokens, c.jvSensitiveMetadataExportTokens(n)...)
 		contextTokens = append(contextTokens, c.jvFunctionTokens(name, n, params, paramTypes)...)
 		contextTokens = append(contextTokens, c.jvCallGuardTokens(n)...)
-		return []nir.Stmt{nir.FuncDef{Name: name, Params: params, ParamTypes: paramTypes, Body: body, Loc: L,
+		return []nir.Stmt{nir.FuncDef{Name: name, Returns: c.jvReturnsType(n), Params: params, ParamTypes: paramTypes,
+			Body: body, Loc: L,
 			ContextTokens: contextTokens,
 			ParamEntries:  c.jvParamEntries(name, params, paramTypes, tokens, c.jvParamAnnotationTokens(paramsNode)), Exported: c.javaPublic(n)}}
 	case "field_declaration", "local_variable_declaration":
@@ -647,6 +648,23 @@ func (c *jvConv) paramTypes(params *tree_sitter.Node) map[string]string {
 		}
 	}
 	return out
+}
+
+// jvReturnsType is a method declaration's declared result type — the type a call to it
+// evaluates to, which is what types a receiver chained on that call's result
+// (`getFetcher().fetch(u)`). The parameter's declared type and the result's are the two
+// halves of the same declaration: the lowering reads the first to type a local and the
+// second to type a call result. A constructor has no `type` field, and `void` states that
+// the call evaluates to nothing; both yield "".
+func (c *jvConv) jvReturnsType(n *tree_sitter.Node) string {
+	if c.kind(n) != "method_declaration" {
+		return ""
+	}
+	typ := cleanTypeName(paramTypeFromField(c, n))
+	if typ == "" || typ == "void" {
+		return ""
+	}
+	return typ
 }
 
 func (c *jvConv) jvClassBases(n *tree_sitter.Node) []string {
