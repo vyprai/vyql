@@ -2,7 +2,33 @@ package treesitter_test
 
 import (
 	"testing"
+
+	"github.com/vyprai/vyql/internal/usg"
 )
+
+// javaParamReachesArg reads the call's index-th argument off the call node's own
+// argN slot and reports whether the parameter named from flows to it. The shared
+// javaParamReachesCallArg cannot ask about one argument of a call that takes
+// several — it refuses rather than guessing which slot was meant.
+func javaParamReachesArg(t *testing.T, g usg.Store, from, callee string, index int) bool {
+	t.Helper()
+	call, ok, err := g.GetNode(javaOneNode(t, g, "code.Call", "callee_path", callee))
+	if err != nil || !ok {
+		t.Fatalf("call %s is missing from the graph", callee)
+	}
+	arg, ok, err := g.GetNode(call.Prop("arg" + string(rune('0'+index))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || arg.Type != "code.Arg" {
+		t.Fatalf("call %s has no argument slot %d", callee, index)
+	}
+	reach, err := usg.BFS(g, javaOneNode(t, g, "code.Param", "name", from), "FLOWS", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reach[arg.ID]
+}
 
 // TestJavaThrowLowersTheThrownCall: `throw new E(arg)` constructs the exception the
 // statement throws, so the constructor call is a real graph node a binding can label.
@@ -83,5 +109,34 @@ func TestJavaThrowInsideTryBodyResumesInHandler(t *testing.T) {
 	}
 	if len(exits) != 0 {
 		t.Fatalf("a throw its handler catches recorded %d Exit markers, so it would dominate the code after the try instead of resuming in the handler", len(exits))
+	}
+}
+
+// TestJavaThrowInCatchHandlerLowersTheThrownCall: the context the blocked rank measured —
+// CVE-2024-1102's sink is a multi-argument message-bundle call thrown from inside a catch
+// handler, reached through collectBlocks' catch_clause walk rather than the block and
+// try-body paths above. The thrown call has to be a node the credential-bearing argument
+// reaches, and a handler's throw — unlike a body's — leaves the function: nothing after
+// the try runs, so the statement records an Exit marker rather than resuming anywhere.
+func TestJavaThrowInCatchHandlerLowersTheThrownCall(t *testing.T) {
+	g := javaLower(t, `class JdbcRepository {
+  void getConnection(String dbUrl, Properties dbProperties) {
+    try {
+      connect(dbUrl);
+    } catch (final Exception e) {
+      throw BatchMessages.MESSAGES.failToObtainConnection(e, dbUrl, dbProperties);
+    }
+    release(dbUrl);
+  }
+}`)
+	if !javaParamReachesArg(t, g, "dbProperties", "BatchMessages.MESSAGES.failToObtainConnection", 2) {
+		t.Fatalf("a call thrown from a catch handler produced no node its argument could reach")
+	}
+	exits, err := g.NodesOfType("code.Exit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exits) == 0 {
+		t.Fatalf("a throw from a catch handler recorded no Exit marker, so it would fall through to the statements after the try")
 	}
 }
