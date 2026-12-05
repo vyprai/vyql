@@ -27,6 +27,11 @@ type jvConv struct {
 	// not hold its enclosing class's instance fields, so the enclosing body's
 	// field facts must not reach the nested class's members.
 	fieldInitTokens []string
+	// fieldAnnotationTokens holds the enclosing class body's field-annotation
+	// tokens, with the same per-class save/restore discipline as fieldInitTokens
+	// and for the same reason: the annotation sits on the enclosing class's own
+	// field, not on anything the nested class declares.
+	fieldAnnotationTokens []string
 	// hoisted collects statements extracted out of an expression position —
 	// the body of an anonymous class (`new T() { ... }`). They are appended
 	// after the statement containing the expression by stmt, so the class's
@@ -174,12 +179,16 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 		c.classContextTokens = append(c.classContextTokens, c.jvModifierTokens(n, "class_modifier:")...)
 		prevFieldInit := c.fieldInitTokens
 		c.fieldInitTokens = c.jvFieldInitTokens(c.field(n, "body"), c.kind(n) == "interface_declaration")
+		prevFieldAnns := c.fieldAnnotationTokens
+		c.fieldAnnotationTokens = c.jvFieldAnnotationTokens(c.field(n, "body"))
 		cd := nir.ClassDef{Name: name, Body: c.decls(c.field(n, "body")), Loc: L, Bases: bases,
 			Members: c.jvFieldNames(c.field(n, "body")), Annotations: ownAnnotations,
-			Exported: c.javaPublic(n)}
+			FieldAnnotations: c.fieldAnnotationTokens,
+			Exported:         c.javaPublic(n)}
 		c.classParamTokens = prevParams
 		c.classContextTokens = prevContext
 		c.fieldInitTokens = prevFieldInit
+		c.fieldAnnotationTokens = prevFieldAnns
 		c.enumBases = prevEnumBases
 		return []nir.Stmt{cd}
 	case "enum_constant":
@@ -200,9 +209,13 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 		c.classContextTokens = append(append([]string{}, prevContext...), javaClassContextTokens(name, c.enumBases)...)
 		prevFieldInit := c.fieldInitTokens
 		c.fieldInitTokens = c.jvFieldInitTokens(body, false)
-		cd := nir.ClassDef{Name: name, Body: c.decls(body), Loc: L, Bases: c.enumBases}
+		prevFieldAnns := c.fieldAnnotationTokens
+		c.fieldAnnotationTokens = c.jvFieldAnnotationTokens(body)
+		cd := nir.ClassDef{Name: name, Body: c.decls(body), Loc: L, Bases: c.enumBases,
+			FieldAnnotations: c.fieldAnnotationTokens}
 		c.classContextTokens = prevContext
 		c.fieldInitTokens = prevFieldInit
+		c.fieldAnnotationTokens = prevFieldAnns
 		return []nir.Stmt{cd}
 	case "method_declaration", "constructor_declaration":
 		name := c.text(c.field(n, "name"))
@@ -217,11 +230,14 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 		tokens = append(tokens, annotationTokens...)
 		contextTokens := append([]string{}, c.classContextTokens...)
 		contextTokens = append(contextTokens, c.fieldInitTokens...)
+		contextTokens = append(contextTokens, c.fieldAnnotationTokens...)
 		contextTokens = append(contextTokens, annotationTokens...)
 		contextTokens = append(contextTokens, c.jvModifierTokens(n, "function_modifier:")...)
 		contextTokens = append(contextTokens, c.jvSensitiveMetadataExportTokens(n)...)
 		contextTokens = append(contextTokens, c.jvFunctionTokens(name, n, params, paramTypes)...)
-		return []nir.Stmt{nir.FuncDef{Name: name, Params: params, ParamTypes: paramTypes, Body: body, Loc: L,
+		contextTokens = append(contextTokens, c.jvCallGuardTokens(n)...)
+		return []nir.Stmt{nir.FuncDef{Name: name, Returns: c.jvReturnsType(n), Params: params, ParamTypes: paramTypes,
+			Body: body, Loc: L,
 			ContextTokens: contextTokens,
 			ParamEntries:  c.jvParamEntries(name, params, paramTypes, tokens, c.jvParamAnnotationTokens(paramsNode)), Exported: c.javaPublic(n)}}
 	case "field_declaration", "local_variable_declaration":
@@ -253,6 +269,17 @@ func (c *jvConv) stmtOne(n *tree_sitter.Node) []nir.Stmt {
 			return []nir.Stmt{nir.Return{Value: c.expr(kids[0])}}
 		}
 		return []nir.Stmt{nir.Return{}}
+	case "throw_statement":
+		// `throw e` — the expression still has to be evaluated, and `throw new E(x)` /
+		// `throw make(x)` are calls a binding can label and taint can reach. Terminate
+		// (rather than ExprStmt) so the lowering knows the statement leaves the function
+		// without a normal return — it does not fall through to the next statement, and
+		// inside a try body it resumes in the handler.
+		var value nir.Expr
+		if kids := c.namedChildren(n); len(kids) > 0 {
+			value = c.expr(kids[0])
+		}
+		return []nir.Stmt{nir.Terminate{Value: value, Kind: "throw", Loc: L}}
 	// branch-structured (B1). Java did not evaluate the condition before, so Cond stays
 	// nil → the flattened node set is byte-identical.
 	case "if_statement":
@@ -623,6 +650,23 @@ func (c *jvConv) paramTypes(params *tree_sitter.Node) map[string]string {
 	return out
 }
 
+// jvReturnsType is a method declaration's declared result type — the type a call to it
+// evaluates to, which is what types a receiver chained on that call's result
+// (`getFetcher().fetch(u)`). The parameter's declared type and the result's are the two
+// halves of the same declaration: the lowering reads the first to type a local and the
+// second to type a call result. A constructor has no `type` field, and `void` states that
+// the call evaluates to nothing; both yield "".
+func (c *jvConv) jvReturnsType(n *tree_sitter.Node) string {
+	if c.kind(n) != "method_declaration" {
+		return ""
+	}
+	typ := cleanTypeName(paramTypeFromField(c, n))
+	if typ == "" || typ == "void" {
+		return ""
+	}
+	return typ
+}
+
 func (c *jvConv) jvClassBases(n *tree_sitter.Node) []string {
 	var out []string
 	add := func(base string) {
@@ -771,6 +815,70 @@ func (c *jvConv) jvFieldInitTokens(body *tree_sitter.Node, interfaceBody bool) [
 	return out
 }
 
+// jvFieldAnnotationTokens reports the annotations each direct field declaration of a
+// class-like body carries, and what each annotation's arguments say:
+// `field_annotation:<A>` for the annotation (both spellings, as a method's own
+// `annotation:` tokens record) and `field_annotation_arg:<arg>` /
+// `field_annotation_arg:<A>:<arg>` for each argument. A field lowers to a bare
+// assignment, so the modifiers that hold its annotations reach no node and no context
+// token — these are the only channel a field's declaration-site annotation has, and the
+// arguments ride along because that is where a constraint's parameters live
+// (`@Pattern(regexp = "...")` says what it constrains with, not merely that it exists).
+// The token names the annotation rather than the field: which field carries it is a
+// question the class's own code answers, and one annotation spelled the same way on two
+// fields dedups to one entry. Nested classes are skipped: their own declaration walks
+// their fields with their own context.
+func (c *jvConv) jvFieldAnnotationTokens(body *tree_sitter.Node) []string {
+	if body == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(tok string) {
+		if tok == "" || seen[tok] || len(out) >= 512 {
+			return
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+	for _, ch := range c.namedChildren(body) {
+		if c.kind(ch) != "field_declaration" && c.kind(ch) != "constant_declaration" {
+			continue
+		}
+		for _, m := range c.namedChildren(ch) {
+			if c.kind(m) != "modifiers" {
+				continue
+			}
+			for _, a := range c.namedChildren(m) {
+				if k := c.kind(a); k != "annotation" && k != "marker_annotation" {
+					continue
+				}
+				name := c.text(c.field(a, "name"))
+				if name == "" {
+					continue
+				}
+				short := lastSeg(name)
+				add("field_annotation:" + name)
+				if short != name {
+					add("field_annotation:" + short)
+				}
+				for _, arg := range c.namedChildren(c.field(a, "arguments")) {
+					text := javaCompactText(c.text(arg))
+					if text == "" {
+						continue
+					}
+					add("field_annotation_arg:" + text)
+					add("field_annotation_arg:" + name + ":" + text)
+					if short != name {
+						add("field_annotation_arg:" + short + ":" + text)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 // jvAnnotationTokens extracts syntax-level annotation names without interpreting
 // framework/domain meaning. Binding applicators decide what each token means.
 func (c *jvConv) jvAnnotationTokens(n *tree_sitter.Node, prefix string) []string {
@@ -851,6 +959,138 @@ func javaContainsWord(s, word string) bool {
 
 func javaIdentRune(r rune) bool {
 	return r == '_' || r == '$' || (r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')
+}
+
+// maxJavaCallGuardTokens bounds the guard facts one function context carries.
+// Each guarded call contributes one token per condition ahead of it, so a
+// function built out of nested conditionals could otherwise spend the whole
+// budget restating the same few guards. A budget of its own, so these never
+// displace the tokens jvFunctionTokens already collects.
+const maxJavaCallGuardTokens = 64
+
+// jvCallGuardTokens states which conditions had already held when each call in
+// the function was reached, as `call_guard:<callee>=<guard>`. One relation,
+// two spellings:
+//
+//   - an `&&` operand other than the first is evaluated only when every operand
+//     to its left was true (Java short-circuits), so each of those operands
+//     guards every call it makes -- its own, and any made to reach it;
+//   - the consequence arm of an `if` runs only when its condition was true, so
+//     that condition guards every call in the arm.
+//
+// jvFunctionTokens flattens both to scope-level text: `canReadFrom` and
+// `expandedProject.equals(project)` both appear, with nothing saying the first
+// is reached only under the second. A permission consult that is skipped for
+// one naming form of its target is then indistinguishable from one made
+// unconditionally. The guard is stated, not judged -- whether a guarded call
+// should have been unconditional is a rule's decision.
+//
+// Only conditions that HELD are recorded. The alternative arm of an `if` and
+// the operands of an `||` chain are reached when their condition failed, and
+// recording that under this token would misreport it. Bodies that run at their
+// own time -- a lambda's, a local or anonymous class's members -- are not
+// walked, because their calls do not run where the guard sits.
+func (c *jvConv) jvCallGuardTokens(fn *tree_sitter.Node) []string {
+	seen := map[string]bool{}
+	var out []string
+	emit := func(callee, guard string) {
+		if callee == "" || guard == "" || len(out) >= maxJavaCallGuardTokens {
+			return
+		}
+		key := callee + "\x00" + guard
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, "call_guard:"+callee+"="+guard)
+	}
+	calleePath := func(n *tree_sitter.Node) string {
+		switch c.kind(n) {
+		case "method_invocation":
+			return c.dotted(n)
+		case "object_creation_expression":
+			return c.dotted(c.field(n, "type"))
+		}
+		return ""
+	}
+	var walk func(n *tree_sitter.Node, guards []string)
+	walk = func(n *tree_sitter.Node, guards []string) {
+		if n == nil || len(out) >= maxJavaCallGuardTokens {
+			return
+		}
+		switch c.kind(n) {
+		case "lambda_expression", "class_declaration", "interface_declaration",
+			"enum_declaration", "record_declaration", "enum_constant":
+			return
+		case "if_statement":
+			cond := c.field(n, "condition")
+			walk(cond, guards)
+			if arm := c.field(n, "consequence"); arm != nil {
+				// the arm runs only when the condition held; the alternative runs
+				// only when it failed, so it keeps the guards it inherited.
+				if text := javaExprToken(c.text(cond)); text != "" {
+					walk(arm, append(append([]string{}, guards...), text))
+				} else {
+					walk(arm, guards)
+				}
+			}
+			walk(c.field(n, "alternative"), guards)
+			return
+		}
+		if ops := c.jvAndOperands(n); ops != nil {
+			for i, op := range ops {
+				if op == nil {
+					continue
+				}
+				next := make([]string, 0, len(guards)+i)
+				next = append(next, guards...)
+				for _, held := range ops[:i] {
+					if text := javaExprToken(c.text(held)); text != "" {
+						next = append(next, text)
+					}
+				}
+				walk(op, next)
+			}
+			return
+		}
+		if callee := calleePath(n); callee != "" && callee != "?" {
+			for _, guard := range guards {
+				emit(callee, guard)
+			}
+		}
+		for _, ch := range c.namedChildren(n) {
+			// a class_body in expression position is the body of an anonymous
+			// class (`new T() { ... }`); its members run at their own time
+			if c.kind(ch) == "class_body" {
+				continue
+			}
+			walk(ch, guards)
+		}
+	}
+	walk(fn, nil)
+	return out
+}
+
+// jvAndOperands flattens one `&&` chain into its operands, left to right -- the
+// order Java evaluates them in. `&&` is left-associative, so a chain nests
+// leftward and flattening by the same operator recovers that order; anything
+// else (a parenthesised `||`, a comparison) stays one operand.
+func (c *jvConv) jvAndOperands(n *tree_sitter.Node) []*tree_sitter.Node {
+	if n == nil || c.kind(n) != "binary_expression" || c.javaOp(n) != "&&" {
+		return nil
+	}
+	var ops []*tree_sitter.Node
+	if left := c.field(n, "left"); left != nil {
+		if sub := c.jvAndOperands(left); sub != nil {
+			ops = append(ops, sub...)
+		} else {
+			ops = append(ops, left)
+		}
+	}
+	if right := c.field(n, "right"); right != nil {
+		ops = append(ops, right)
+	}
+	return ops
 }
 
 func (c *jvConv) jvFunctionTokens(name string, n *tree_sitter.Node, params []string, paramTypes map[string]string) []string {
@@ -1457,13 +1697,17 @@ func (c *jvConv) expr(n *tree_sitter.Node) nir.Expr {
 			prevParams := c.classParamTokens
 			prevContext := c.classContextTokens
 			prevFieldInit := c.fieldInitTokens
+			prevFieldAnns := c.fieldAnnotationTokens
 			c.classParamTokens = append([]string{}, prevParams...)
 			c.classContextTokens = append(append([]string{}, prevContext...), javaClassContextTokens("", []string{base})...)
 			c.fieldInitTokens = c.jvFieldInitTokens(body, false)
-			c.hoisted = append(c.hoisted, nir.ClassDef{Bases: []string{base}, Body: c.decls(body), Loc: L})
+			c.fieldAnnotationTokens = c.jvFieldAnnotationTokens(body)
+			c.hoisted = append(c.hoisted, nir.ClassDef{Bases: []string{base}, Body: c.decls(body), Loc: L,
+				FieldAnnotations: c.fieldAnnotationTokens})
 			c.classParamTokens = prevParams
 			c.classContextTokens = prevContext
 			c.fieldInitTokens = prevFieldInit
+			c.fieldAnnotationTokens = prevFieldAnns
 		}
 		// model `new T(args)` as a constructor call with callee path "T", so
 		// binding applicators can match constructor and type information.
