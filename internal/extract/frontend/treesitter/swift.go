@@ -306,6 +306,16 @@ func (c *swConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 				}
 			}
 		}
+		if c.kind(n) == "guard_statement" {
+			// A guard has no then block of its own: its else is the failure path, and
+			// the fall-through — the code after the guard — runs when the condition
+			// list holds, which is the then of the lowered if. The condition list is
+			// lowered into that shape here rather than above because its `let`
+			// conditions are bindings, not tests.
+			binds, guardCond := c.swGuardConditions(n)
+			then = append(binds, then...)
+			cond = guardCond
+		}
 		return []nir.Stmt{nir.If{Cond: cond, Then: then, Else: els}}
 	case "for_statement":
 		// `for x in seq { ... }` binds the loop variable to the iterated
@@ -837,6 +847,71 @@ func (c *swConv) swCaseMatch(n *tree_sitter.Node) (nir.Expr, []string, bool) {
 		return nil, nil, false
 	}
 	return c.expr(subject), vars, true
+}
+
+// swGuardConditions lowers a guard statement's condition list into the bindings the
+// fall-through reads and the branch condition. `guard let x = EXPR else` is a binding
+// rather than a test: x receives EXPR when the guard is satisfied — the taken arm,
+// whole-subject per identifier, the sound direction, matching the case-match form.
+// The remaining items all have to hold, so they join into one conjunction, the same
+// shape `a && b` lowers to, which keeps every item's calls in the graph.
+//
+// The list's `,` separators and each binding's `=` are unnamed children, so an `=`
+// after a bound name is what says the next item is that binding's subject rather than
+// another condition (`guard let a, let b = e else`).
+func (c *swConv) swGuardConditions(n *tree_sitter.Node) ([]nir.Stmt, nir.Expr) {
+	var conds []*tree_sitter.Node
+	for _, ch := range c.namedChildren(n) {
+		switch c.kind(ch) {
+		case "statements", "else", "if_statement":
+		default:
+			conds = append(conds, ch)
+		}
+	}
+	L := c.loc(n)
+	var binds []nir.Stmt
+	var cond nir.Expr
+	for i := 0; i < len(conds); i++ {
+		if c.kind(conds[i]) != "value_binding_pattern" {
+			e := c.expr(conds[i])
+			if cond == nil {
+				cond = e
+			} else {
+				cond = nir.BinOp{Op: "&&", Left: cond, Right: e, Loc: L}
+			}
+			continue
+		}
+		name := ""
+		if i+1 < len(conds) && c.kind(conds[i+1]) == "simple_identifier" {
+			name = c.text(conds[i+1])
+			i++
+		}
+		if i+1 < len(conds) && c.swSepIsAssign(n, conds[i], conds[i+1]) {
+			subject := conds[i+1]
+			i++
+			if name != "" && name != "_" {
+				binds = append(binds, nir.Assign{Targets: []string{name}, Value: c.expr(subject), Loc: c.loc(subject)})
+			}
+		}
+		// `guard let x` without a subject rebinds its own name; nothing to add.
+	}
+	return binds, cond
+}
+
+// swSepIsAssign reports whether an unnamed `=` sits between the siblings a and b of n:
+// the marker of an optional binding `let x = subject`. A `,` there is the condition-list
+// separator, so the item after the name is another condition, not a subject.
+func (c *swConv) swSepIsAssign(n, a, b *tree_sitter.Node) bool {
+	for i := uint(0); i < n.ChildCount(); i++ {
+		ch := n.Child(i)
+		if ch.IsNamed() || ch.EndByte() <= a.EndByte() || ch.StartByte() >= b.StartByte() {
+			continue
+		}
+		if c.text(ch) == "=" {
+			return true
+		}
+	}
+	return false
 }
 
 // swIsSubscript reports whether n is a subscript access `base[key]`: Swift's
