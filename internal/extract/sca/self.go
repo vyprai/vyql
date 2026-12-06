@@ -27,7 +27,9 @@ func ParseSetupPySelf(path, content string) []Dep {
 		return nil
 	}
 	name, _ := setupKeywordArg(body, "name")
-	if name == "" {
+	// The distribution's own package directory is named by the distribution name,
+	// which is one path element; a "name" carrying a separator is not a name.
+	if name == "" || strings.ContainsAny(name, `/\`) {
 		return nil
 	}
 	version, computedFrom := setupKeywordArg(body, "version")
