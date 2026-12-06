@@ -307,14 +307,15 @@ func (c *swConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 			}
 		}
 		if c.kind(n) == "guard_statement" {
-			// A guard has no then block of its own: its else is the failure path, and
-			// the fall-through — the code after the guard — runs when the condition
-			// list holds, which is the then of the lowered if. The condition list is
-			// lowered into that shape here rather than above because its `let`
-			// conditions are bindings, not tests.
+			// A guard's only block is its else, which the loop above therefore
+			// collected as `then` — but it is the FAILURE arm, reached when the
+			// condition list does not hold. The taken arm is the fall-through, the
+			// code after the guard, which stmt() never sees; what it contributes is
+			// the bindings the fall-through reads, so those play the then and the
+			// block plays the else. The condition list is lowered here rather than
+			// above because its `let` conditions are bindings, not tests.
 			binds, guardCond := c.swGuardConditions(n)
-			then = append(binds, then...)
-			cond = guardCond
+			return []nir.Stmt{nir.If{Cond: guardCond, Then: binds, Else: append(then, els...)}}
 		}
 		return []nir.Stmt{nir.If{Cond: cond, Then: then, Else: els}}
 	case "for_statement":

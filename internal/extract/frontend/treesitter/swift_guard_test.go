@@ -3,6 +3,7 @@ package treesitter_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/vyprai/vyql/internal/extract/frontend/treesitter"
@@ -95,6 +96,21 @@ func swiftFlows(t *testing.T, g usg.Store, src, dst string) bool {
 	return reach[dst]
 }
 
+// swiftInArm reports whether the one call named by callee was lowered inside the arm of the
+// nearest enclosing branch named arm ("t" or "e") — the region is what tells a rule which
+// branch a check or a sink sat in, so it is the observable half of how a statement's arms
+// were built.
+func swiftInArm(t *testing.T, g usg.Store, callee, arm string) bool {
+	t.Helper()
+	id := swiftOneNode(t, g, "code.Call", "callee_path", callee)
+	n, ok, err := g.GetNode(id)
+	if err != nil || !ok {
+		t.Fatalf("call %s vanished", callee)
+	}
+	seg := n.Region[strings.LastIndex(n.Region, "/")+1:]
+	return strings.HasPrefix(seg, "if") && strings.HasSuffix(seg, "."+arm)
+}
+
 // A guard's `let x = EXPR` condition is a binding, not a test: x receives EXPR when the
 // guard is satisfied, which is the fall-through — the code after the else block. The
 // frontend used to lower no part of a guard's condition list, so EXPR produced no node
@@ -117,6 +133,31 @@ func TestSwiftGuardLetBindsTheSubjectTheFallThroughReads(t *testing.T) {
 	}
 }
 
+// A guard's only block is its else, and that block is the FAILURE arm — the arm that runs
+// when the condition list does not hold. The bindings the fall-through reads are the taken
+// arm instead, so the two sit in opposite regions from an if's bodies, and a rule that asks
+// which branch a call sat in gets the truth rather than the mirror image.
+func TestSwiftGuardElseBlockIsTheFailureArm(t *testing.T) {
+	g := swiftLower(t, `func handler(request: RouterRequest) {
+    guard let path = request.parameter("file") else {
+        respond(error)
+        return
+    }
+    sendFile(path)
+}`)
+	if !swiftInArm(t, g, "request.parameter", "t") {
+		t.Fatalf("a guard binding's subject was lowered outside the taken arm")
+	}
+	if !swiftInArm(t, g, "respond", "e") {
+		t.Fatalf("a guard's else block was lowered outside the failure arm")
+	}
+	// the fall-through is the guard's taken arm continuing: it stays in the
+	// enclosing region, not inside either one
+	if swiftInArm(t, g, "sendFile", "t") || swiftInArm(t, g, "sendFile", "e") {
+		t.Fatalf("the code after a guard was lowered inside the guard's branches")
+	}
+}
+
 // A guard with a plain condition still has to lower that condition: the call in it is a
 // source or sink like any other, and it is also what the branch's guard observations ride
 // on. Before the fix the condition was dropped outright because only if_statement was
@@ -129,6 +170,41 @@ func TestSwiftGuardPlainConditionBecomesTheBranchCondition(t *testing.T) {
     proceed(input)
 }`)
 	swiftOneNode(t, g, "code.Call", "callee_path", "validator.allows")
+}
+
+// Because the else block is the failure arm and the condition list is the branch's
+// condition, an exit written in that block is an exit taken because the condition FAILED:
+// the Exit marker carries the condition as its guard, in the failure arm's region. That is
+// what lets a solver tell an early return that abandons the flow from one that ends the
+// function outright, and it is lost both when the condition is dropped (no guard to carry)
+// and when the block is lowered as the taken arm.
+func TestSwiftGuardExitCarriesTheFailedCondition(t *testing.T) {
+	g := swiftLower(t, `func handler(input: String) {
+    guard validator.allows(input) else {
+        throw Reject()
+    }
+    proceed(input)
+}`)
+	cond := swiftOneNode(t, g, "code.Call", "callee_path", "validator.allows")
+	ids, err := g.NodesOfType("code.Exit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		n, ok, err := g.GetNode(id)
+		if err != nil || !ok {
+			t.Fatal(err)
+		}
+		seg := n.Region[strings.LastIndex(n.Region, "/")+1:]
+		if !strings.HasSuffix(seg, ".e") {
+			t.Fatalf("a guard's else-block exit was recorded in %s, not the failure arm", n.Region)
+		}
+		if n.Prop(usg.ExitGuardProp) != cond {
+			t.Fatalf("a guard's else-block exit carries guard %q, not the condition %s", n.Prop(usg.ExitGuardProp), cond)
+		}
+		return
+	}
+	t.Fatalf("no Exit marker was recorded for the guard's else block")
 }
 
 // A condition list mixes bindings and tests (`guard let u = e, check(u) != nil else`):
