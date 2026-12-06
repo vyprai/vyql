@@ -10,11 +10,14 @@ import (
 	"github.com/vyprai/vyql/internal/usg"
 )
 
-// manifestParsers maps a dependency-manifest basename to its ecosystem and reader.
+// manifestParsers maps a dependency-manifest pattern to its ecosystem and reader.
+// A pattern is a basename, unless it starts with "*": the remainder is then a
+// filename suffix, for manifests named after the package they describe — a gem's
+// gemspec is netaddr.gemspec, so no basename could name it.
 var manifestParsers = []struct {
-	base  string
-	eco   string
-	parse func(string) []Dep
+	pattern string
+	eco     string
+	parse   func(string) []Dep
 }{
 	{"requirements.txt", "pypi", ParseRequirements},
 	{"setup.py", "pypi", ParseSetupPy},
@@ -25,6 +28,7 @@ var manifestParsers = []struct {
 	{"go.mod", "go", ParseGoMod},
 	{"pom.xml", "maven", ParsePomXML},
 	{"cargo.lock", "git", ParseCargoLockGit},
+	{"*.gemspec", "rubygems", ParseGemspec},
 }
 
 // Apply discovers dependency manifests under the scanned paths, adds SBOM nodes to the graph,
@@ -42,7 +46,7 @@ func Apply(g usg.Store, paths []string) {
 		root := scanRootFor(p, info)
 		entries := entriesForSCAPath(p, info)
 		for _, mp := range manifestParsers {
-			for _, f := range filesWithBase(entries, mp.base) {
+			for _, f := range manifestFiles(entries, mp.pattern) {
 				b, err := os.ReadFile(f)
 				if err != nil {
 					continue
@@ -114,6 +118,21 @@ func filesWithBase(entries []treesitter.Entry, base string) []string {
 		}
 	}
 	return out
+}
+
+// manifestFiles returns the entries a manifest pattern names: an exact basename,
+// or a "*suffix" pattern for manifests whose name varies with the package.
+func manifestFiles(entries []treesitter.Entry, pattern string) []string {
+	if suffix, ok := strings.CutPrefix(strings.ToLower(pattern), "*"); ok {
+		var out []string
+		for _, e := range entries {
+			if strings.HasSuffix(e.Base, suffix) {
+				out = append(out, e.Path)
+			}
+		}
+		return out
+	}
+	return filesWithBase(entries, pattern)
 }
 
 func scaRoots(p string, info os.FileInfo) []string {
