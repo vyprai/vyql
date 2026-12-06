@@ -363,11 +363,12 @@ func applyScanCache(v string) func() {
 }
 
 // applyMaxRAM honors --max-ram: it partitions the budget across the pools a scan provisions,
-// applies the heap ceiling, and arms the disk-backed BadgerGraph store so node detail can
-// leave RAM — a graph the ceiling cannot hold is built there (see holdOneGraphInRAM for when
-// one that it can holds RAM instead). A target that goes over the one-graph limit is
-// partitioned, and each partition is small enough to hold in RAM — see scanPartitionsCollect
-// for why the disk store is bypassed there. Returns a cleanup func that removes the graph db.
+// applies the heap ceiling, and provisions the disk-backed BadgerGraph store's directory and
+// budgets (no scan path selects that store any more — see holdOneGraphInRAM for the
+// measurement that retired it; the directory also holds the transient body spool a bounded
+// scan lowers from). A target that goes over the one-graph limit is partitioned, and each
+// partition is small enough to hold in RAM — see scanPartitionsCollect for why the disk
+// store is bypassed there. Returns a cleanup func that removes the graph db.
 // Overrides the auto-80% default; an invalid value is reported and ignored.
 func applyMaxRAM(v string) func() {
 	noop := func() {}
@@ -499,23 +500,31 @@ const minPartitionBytes = 2 << 20
 // holdOneGraphInRAM decides the store for a scan building ONE resident graph under a RAM
 // ceiling, and returns the func that undoes its decision.
 //
-// The disk-backed store is that graph's bound when the ceiling cannot hold it. For a target
-// the ceiling comfortably holds, the store costs more than the graph it spares: its detail
-// buffer, write path and caches sit resident alongside a structural core that never leaves
-// RAM in either store, so a multi-package target that lowers to a million-odd nodes peaks
-// several times its in-RAM footprint — measured on such a repository, 4626MiB through the
-// disk store against 1220MiB through the in-RAM one — and the safety stop ends the scan
-// before the first rule has run: an empty report from a ceiling the scan easily afforded.
-// The partition planner's own measure decides which case this is: a target PlanPartitions
-// leaves unpartitioned is a target one graph holds, and the int-indexed in-RAM store is the
-// cheaper way to hold it (the same store a partitioned scan already builds per partition).
-// Over the limit the scan is partitioned, or — for a run that must serialise one graph —
-// the disk-backed store remains the bound, so it is returned untouched there.
-func holdOneGraphInRAM(paths []string, excludes extract.Excludes) func() {
+// The disk-backed store costs more than the graph it spares, whatever the graph's size.
+// Its detail buffer, write path and caches sit resident alongside a structural core that
+// never leaves RAM in either store — measured on a multi-package target that lowers to a
+// million-odd nodes, 4626MiB through the disk store against 1220MiB through the in-RAM
+// one — and the detail it does displace from RAM comes back with interest: binding
+// matching reads every node's detail once, and the store's tables are mmap'd, so the
+// read-back pages the whole spilled payload back into resident memory while the block
+// cache fills with blocks that sequential scan reads exactly once. A Python clone whose
+// lowered detail lands just past the buffer — 8.4MB of weighed source against the 7.8MB
+// one-graph limit a 4GB ceiling draws — was stopped at that ceiling's safety threshold
+// with no report through the disk path, while the same clone at 4.5GB, where the buffer
+// holds the detail and no spill happens, peaked 3.2GiB and completed.
+//
+// The one-graph limit the partition planner works from no longer decides the store,
+// because on the far side of that limit the planner keeps plain scans bounded a different
+// way: it partitions them, and each partition is held in RAM by scanPartitionsCollect. A
+// run that must serialise one graph — -stats, the flag reports — has no partitioning to
+// fall back on, and handing it the disk store hands it the read-back above: a graph the
+// ceiling affords dies at the watchdog, and a graph it does not afford dies there too,
+// only later and having written the detail out first. Both cases are better served by the
+// in-RAM store, which either completes inside the ceiling or is stopped at the watchdog
+// with the standard message. The disk store stays armed for the lowering knobs and its
+// own tests; no scan path selects it.
+func holdOneGraphInRAM() func() {
 	if lowering.DiskStorePath == "" || scanSourceLimit <= 0 {
-		return func() {}
-	}
-	if extract.PlanPartitions(paths, excludes, scanSourceLimit, scanSourceBudget) != nil {
 		return func() {}
 	}
 	prev := lowering.UseIntStore
@@ -689,8 +698,7 @@ func scanPartitionsCollect(paths []string, ruleSources []parser.V2DefinitionSour
 	// A partition is sized to hold a graph the ceiling can afford in RAM, and the
 	// badger store costs as much again as a partition's graph in write-path buffers
 	// (memtable arenas, SST builders, block cache) that the Go heap limit cannot see.
-	// The disk store exists for the one-graph scan that is genuinely too big to hold;
-	// a partitioned scan holds each partition in RAM and releases it whole instead.
+	// A partitioned scan holds each partition in RAM and releases it whole instead.
 	prevIntStore := lowering.UseIntStore
 	lowering.UseIntStore = true
 	defer func() { lowering.UseIntStore = prevIntStore }()
@@ -748,9 +756,9 @@ func scanPathsWithProfileDemand(paths []string, ruleSources []parser.V2Definitio
 	build.BindingConcepts = bindingConcepts
 	build.Sync = syncCollector
 	// The store choice is per build: a partitioned scan sets UseIntStore around its whole
-	// loop, and a run that must serialise one graph too big for the ceiling keeps the
-	// disk-backed store this scan was armed with.
-	restoreStore := holdOneGraphInRAM(paths, build.Excludes)
+	// loop, and a run that builds one graph holds it in RAM — see holdOneGraphInRAM for
+	// why the disk-backed store loses that comparison at any size.
+	restoreStore := holdOneGraphInRAM()
 	g, stats, err := extract.BuildGraph(paths, extract.SharedDeltaCache(), build)
 	restoreStore()
 	if err != nil {

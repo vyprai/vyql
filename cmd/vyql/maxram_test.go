@@ -144,10 +144,17 @@ func TestBoundedOneGraphScanHoldsItsGraphInRAM(t *testing.T) {
 	}
 }
 
-// The bound the disk-backed store exists to provide stays where it belongs: a target over
-// the one-graph limit for its ceiling still spills, so a run that must serialise one graph
-// is not handed a graph RAM cannot hold.
-func TestBoundedScanSpillsAGraphTheCeilingCannotHold(t *testing.T) {
+// Past the one-graph limit the store does not change: a plain scan is partitioned and each
+// partition held in RAM, and the run that is not — one that must serialise a single graph,
+// like -stats — has nothing to fall back on. Handing that run the disk-backed store hands it
+// the read-back: binding matching reads every node's detail once through mmap'd tables, so a
+// clone whose lowered detail lands just past the detail buffer pages the whole spill back
+// into resident memory on top of the buffers that never left. Measured on a Python clone of
+// 8.4MB weighed source against the 7.8MB one-graph limit a 4GB ceiling draws, that run was
+// stopped at the safety threshold with no report, while holding the graph in RAM it peaked
+// 2.8GiB and completed. The in-RAM store bounds the graph the only honest way left: the
+// watchdog.
+func TestBoundedOneGraphScanHoldsRAMPastTheOneGraphLimit(t *testing.T) {
 	cacheHome(t)
 	prev := debug.SetMemoryLimit(-1)
 	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
@@ -162,7 +169,9 @@ func TestBoundedScanSpillsAGraphTheCeilingCannotHold(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadRules: %v", err)
 	}
-	_, _, g, err := scanPathsWithProfileDemand([]string{dir}, rules, "", true, extract.Options{})
+	// pruneBindings=false is the must-serialise-one-graph demand (-stats, the flag reports):
+	// the shape with no partitioning to fall back on.
+	_, _, g, err := scanPathsWithProfileDemand([]string{dir}, rules, "", false, extract.Options{})
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
@@ -170,8 +179,9 @@ func TestBoundedScanSpillsAGraphTheCeilingCannotHold(t *testing.T) {
 		t.Fatal("no graph was built from the fixture")
 	}
 	t.Cleanup(func() { _ = usg.Close(g) })
-	if _, disk := g.(*usg.BadgerGraph); !disk {
-		t.Error("a target over the one-graph limit was held in RAM; the disk-backed store is its bound")
+	if _, disk := g.(*usg.BadgerGraph); disk {
+		t.Error("a run that must serialise one graph was handed the disk-backed store;" +
+			" its read-back costs more resident memory than the graph it spares")
 	}
 }
 
