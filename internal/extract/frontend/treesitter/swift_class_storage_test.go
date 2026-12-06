@@ -10,12 +10,18 @@ import (
 	"github.com/vyprai/vyql/internal/usg"
 )
 
-// The two shapes below are the store-then-read pairs a terminal emulator splits across two
-// entry points it registers in a dispatch table: an escape sequence handler stores what the
-// host sent into a stored property, and a handler reached later — not by a call from the
-// first, but by the same table — reads the property back and echoes it to the reply channel.
+// The shapes below are the store-then-read pairs a terminal emulator splits across two entry
+// points it registers in a dispatch table: an escape sequence handler stores what the host
+// sent into a stored property, and a handler reached later — not by a call from the first,
+// but by the same table — reads the property back and echoes it to the reply channel.
 // Neither function ever calls the other, so the only edge that can join them is the class's
 // own storage.
+//
+// Two spellings of that storage, both taken from SwiftTerm's own code (Terminal.swift at
+// a94e6b24^): a property declared WITH an initializer is bound by the class body, so the bare
+// name resolves to that binding from every method; a property declared WITHOUT one has no
+// class-scope binding, so the bare name and every `self.`-spelled access share the class's
+// receiver slot instead.
 
 // lowerSwiftFile extracts and lowers one Swift module, so a test can ask what a value in it
 // can reach.
@@ -53,7 +59,9 @@ func swiftReachesArg(t *testing.T, g usg.Store, fn, param, calleePath string, ar
 }
 
 // A stored property written by one method and read by another method of the same class: the
-// title an OSC handler parked, read back by the window-report handler that answers the host.
+// title an OSC handler parked (Terminal.swift:4936 `terminalTitle = text`, a property
+// declared `var terminalTitle: String = ""` at 4929), read back bare by the CSI 21 handler
+// that answers the host.
 func TestSwiftStoredPropertyWrittenInOneMethodReachesTheMethodThatReadsIt(t *testing.T) {
 	g := lowerSwiftFile(t, `import Foundation
 
@@ -83,14 +91,19 @@ public class Terminal {
 	}
 }
 
-// The same store-then-read spelled through `self` on both ends, the form a nested handler
-// class uses for the bytes it accumulates: `self.data.append(x)` in the payload sink, a bare
-// `data` read in the reply.
+// The same store-then-read over a property declared with no initializer, the form the nested
+// DCS handler class uses (Terminal.swift:664 `var data: [UInt8]`, `data = []` in init): the
+// payload sink spells the member `self.data.append(x)`, the reply reads it bare.
 func TestSwiftStoredPropertyAppendedThroughSelfReachesTheMethodThatReadsIt(t *testing.T) {
 	g := lowerSwiftFile(t, `import Foundation
 
 public class DECRQSS {
-    var data: [UInt8] = []
+    var data: [UInt8]
+
+    public init (terminal: Terminal)
+    {
+        data = []
+    }
 
     func put (data : ArraySlice<UInt8>)
     {
@@ -111,22 +124,28 @@ public class DECRQSS {
 	}
 }
 
-// The store spelled `self.property = value` rather than the bare name, joined to the bare
-// read the reply is built from.
+// A store spelled through the receiver (`self.property = value`) on the same uninitialized
+// property: the member write is a store, not a dropped expression, so the method that reads
+// the property back bare sees it.
 func TestSwiftSelfPropertyStoreReachesTheMethodThatReadsIt(t *testing.T) {
 	g := lowerSwiftFile(t, `import Foundation
 
 public class Terminal {
-    var terminalTitle: String = ""
+    var pendingTitle: String
+
+    public init ()
+    {
+        pendingTitle = ""
+    }
 
     public func setTitle (text: String)
     {
-        self.terminalTitle = text
+        self.pendingTitle = text
     }
 
     func cmdWindowOptions (_ pars: [Int])
     {
-        sendResponse(terminalTitle)
+        sendResponse(pendingTitle)
     }
 
     public func sendResponse (_ text: String)
@@ -137,6 +156,39 @@ public class Terminal {
 `)
 	if !swiftReachesArg(t, g, "setTitle", "text", "tdel.send.source.data", 1) {
 		t.Fatal("a value stored through `self.property = v` did not reach the method that reads the property back")
+	}
+}
+
+// The same title pair with the property declared AFTER both methods — the real file's own
+// order (Terminal.swift declares `terminalTitle` at 4929, long after `cmdWindowOptions` at
+// 2618 reads it): the property's storage must be bound before any method body lowers,
+// wherever the declaration sits, or the methods would disagree about which slot the bare
+// name means.
+func TestSwiftStoredPropertyDeclaredAfterTheMethodsStillJoins(t *testing.T) {
+	g := lowerSwiftFile(t, `import Foundation
+
+public class Terminal {
+    public func setTitle (text: String)
+    {
+        terminalTitle = text
+    }
+
+    func cmdWindowOptions (_ pars: [Int])
+    {
+        let tt = terminalTitle.replacingOccurrences(of: "\\", with: "")
+        sendResponse("l\(tt)")
+    }
+
+    public func sendResponse (_ text: String)
+    {
+        tdel?.send(source: self, data: text)
+    }
+
+    var terminalTitle: String = ""
+}
+`)
+	if !swiftReachesArg(t, g, "setTitle", "text", "tdel.send.source.data", 1) {
+		t.Fatal("a stored property declared after the methods that spell it did not join them")
 	}
 }
 
