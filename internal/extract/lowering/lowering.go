@@ -4377,7 +4377,33 @@ func (l *lowerer) stmt(s nir.Stmt, sc *scope) {
 		// usually takes -- would otherwise have no member evidence for them to ride on.
 		memberTokens := append(append([]string{}, st.FieldAnnotations...), l.classMemberContextTokens(st.Body)...)
 		l.classContextAnalysisEvent(st.Loc, st.Name, st.Bases, memberTokens)
-		l.block(st.Body, newScope())
+		csc := newScope()
+		l.block(st.Body, csc)
+		// A declared member has TWO candidate storage nodes, and a program that spells one
+		// end of a store-then-read pair each way never joins: the field's declaration node
+		// (an initializer at class-body scope binds the bare name, so a bare read in any
+		// method resolves to it) and the receiver's element slot (every `self.x`/`this.x`
+		// spelled access, and the bare spelling once no initializer bound the name). They
+		// model the same field of the same class, so bridge them in both directions — the
+		// value a setter parked through either spelling reaches the getter that reads
+		// either spelling. Edge-based, so it is order-independent against the method bodies
+		// lowered inside l.block above.
+		if len(st.Members) > 0 {
+			self := l.classSelfNode(l.curNS, st.Name, st.Loc)
+			for _, m := range st.Members {
+				if strings.Contains(m, ".") {
+					continue
+				}
+				d := csc.node[m]
+				if d == "" {
+					continue
+				}
+				if slot := l.memberElemSlot(self, st.Name, m, st.Loc); slot != d {
+					l.flow(d, slot)
+					l.flow(slot, d)
+				}
+			}
+		}
 		l.classNest = l.classNest[:len(l.classNest)-1]
 		l.curClass = prev
 	case nir.FuncDef:
