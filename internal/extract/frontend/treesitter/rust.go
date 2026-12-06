@@ -32,6 +32,12 @@ type rsConv struct {
 	// attribution (rsDelegatedContextTokens).
 	siblings    map[string]*tree_sitter.Node
 	calleeFacts map[string][]string
+	// structShapes indexes the file's struct declarations by base name: which
+	// of a struct's own type parameters its fields hold outside PhantomData.
+	// An unsafe auto-trait impl is judged against that set
+	// (rsImplDischargesMissingBound), which is why the pass fills it before
+	// the module is walked.
+	structShapes map[string]rsStructShape
 	// commandGates holds the string members of every compile-time string-array
 	// const and static the file declares (name -> members), and
 	// rootSubcommands holds the command names the clap subcommand enum a
@@ -59,6 +65,7 @@ func ExtractRust(files []string, root string) (nir.Program, error) {
 		func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool) {
 			c := &rsConv{src: src, file: rel, key: moduleKey(root, abs, ".rs")}
 			c.rsCollectRefcountDrops(tree.RootNode())
+			c.rsCollectStructShapes(tree.RootNode())
 			c.commandGates, c.rootSubcommands = c.rsCollectCommandGates(tree.RootNode())
 			c.siblings = c.rsSiblingFunctionBodies(tree.RootNode())
 			c.calleeFacts = map[string][]string{}
@@ -925,28 +932,40 @@ func dedupeStrings(values []string) []string {
 	return out
 }
 
-// rsImplParameterBounds returns an impl's type parameter names and which
-// thread-safety auto-trait bounds (Send, Sync) constrain at least one of
-// them. Only bounds attached to a parameter the impl itself declares count:
-// a bound on an associated type (`where R::GuardMarker: Send`) constrains a
+// rsImplBounds is what an impl's own parameter list and where clause say
+// about the type parameters it declares: their names, which of them carry a
+// thread-safety auto-trait bound (Send, Sync) of their own, which of the two
+// traits those bounds name, and the text of every bound attached to each one.
+// Only bounds attached to a parameter the impl itself declares count: a bound
+// on an associated type (`where R::GuardMarker: Send`) constrains a
 // projection, not the parameter, and a bound on some other type constrains
 // nothing this impl is generic over.
-func (c *rsConv) rsImplParameterBounds(n *tree_sitter.Node) ([]string, map[string]bool) {
-	bounded := map[string]bool{}
+type rsImplBounds struct {
+	params  []string
+	bounded map[string]bool
+	traits  map[string]bool
+	onParam map[string][]string
+}
+
+func (c *rsConv) rsImplParameterBounds(n *tree_sitter.Node) rsImplBounds {
+	b := rsImplBounds{
+		bounded: map[string]bool{},
+		traits:  map[string]bool{},
+		onParam: map[string][]string{},
+	}
 	tp := c.field(n, "type_parameters")
 	if tp == nil {
-		return nil, bounded
+		return b
 	}
-	params := []string{}
 	declared := map[string]bool{}
 	for _, ch := range children(tp) {
 		if c.kind(ch) != "type_parameter" {
 			continue
 		}
-		name := c.text(orSelf(c.field(ch, "name"), ch))
-		params = append(params, name)
-		declared[strings.TrimSpace(name)] = true
-		c.rsCollectAutoTraitBounds(c.field(ch, "bounds"), bounded)
+		name := strings.TrimSpace(c.text(orSelf(c.field(ch, "name"), ch)))
+		b.params = append(b.params, name)
+		declared[name] = true
+		c.rsCollectParameterBounds(c.field(ch, "bounds"), name, b)
 	}
 	for _, ch := range children(n) {
 		if c.kind(ch) != "where_clause" {
@@ -960,33 +979,273 @@ func (c *rsConv) rsImplParameterBounds(n *tree_sitter.Node) ([]string, map[strin
 			if left == nil || c.kind(left) != "type_identifier" {
 				continue
 			}
-			if !declared[strings.TrimSpace(c.text(left))] {
+			name := strings.TrimSpace(c.text(left))
+			if !declared[name] {
 				continue
 			}
-			c.rsCollectAutoTraitBounds(c.field(pred, "bounds"), bounded)
+			c.rsCollectParameterBounds(c.field(pred, "bounds"), name, b)
 		}
 	}
-	return params, bounded
+	return b
 }
 
-// rsCollectAutoTraitBounds records which of Send and Sync appear among a
-// parameter's trait bounds.
-func (c *rsConv) rsCollectAutoTraitBounds(bounds *tree_sitter.Node, into map[string]bool) {
+// rsCollectParameterBounds records, for the parameter a trait-bound list is
+// attached to, whether it names Send or Sync, which of the two it named, and
+// each bound's text -- a later judgement reads that text to see which other
+// parameters a parameter's own bounds make its safety depend on.
+func (c *rsConv) rsCollectParameterBounds(bounds *tree_sitter.Node, param string, b rsImplBounds) {
 	if bounds == nil || c.kind(bounds) != "trait_bounds" {
 		return
 	}
-	for _, b := range children(bounds) {
-		if c.kind(b) == "lifetime" {
+	for _, bound := range children(bounds) {
+		if c.kind(bound) == "lifetime" {
 			continue
 		}
-		name := c.text(b)
+		name := c.text(bound)
+		b.onParam[param] = append(b.onParam[param], name)
 		if i := strings.LastIndex(name, "::"); i >= 0 {
 			name = name[i+2:]
 		}
 		if name == "Send" || name == "Sync" {
-			into[name] = true
+			b.bounded[param] = true
+			b.traits[name] = true
 		}
 	}
+}
+
+// rsStructShape is what an unsafe auto-trait impl needs to know about the
+// struct it is written for: the struct's own type parameters in declaration
+// order, and which of them a field holds outside PhantomData.
+type rsStructShape struct {
+	params      []string
+	fieldParams map[string]bool
+}
+
+// rsCollectStructShapes indexes, for this file, each struct declaration by its
+// base name. The struct an impl is written for is often declared after it, so
+// the pass runs over the whole file before conversion.
+func (c *rsConv) rsCollectStructShapes(root *tree_sitter.Node) {
+	c.structShapes = map[string]rsStructShape{}
+	var walk func(n *tree_sitter.Node)
+	walk = func(n *tree_sitter.Node) {
+		if n == nil {
+			return
+		}
+		kind := c.kind(n)
+		if kind == "struct_item" {
+			if name := c.text(c.field(n, "name")); name != "" {
+				if _, seen := c.structShapes[name]; !seen {
+					c.structShapes[name] = c.rsStructShape(n)
+				}
+			}
+		}
+		if !rsItemContainers[kind] {
+			return
+		}
+		for _, ch := range c.namedChildren(n) {
+			walk(ch)
+		}
+	}
+	walk(root)
+}
+
+// rsStructShape reads a struct's own type parameters and the subset its fields
+// hold outside PhantomData.
+func (c *rsConv) rsStructShape(n *tree_sitter.Node) rsStructShape {
+	shape := rsStructShape{fieldParams: map[string]bool{}}
+	if tp := c.field(n, "type_parameters"); tp != nil {
+		for _, ch := range children(tp) {
+			if c.kind(ch) != "type_parameter" {
+				continue
+			}
+			shape.params = append(shape.params, strings.TrimSpace(c.text(orSelf(c.field(ch, "name"), ch))))
+		}
+	}
+	for _, typ := range c.rsStructFieldTypes(c.field(n, "body")) {
+		if rsPhantomDataField(typ) {
+			continue
+		}
+		for _, p := range shape.params {
+			if rsTypeNamesParameter(typ, p) {
+				shape.fieldParams[p] = true
+			}
+		}
+	}
+	return shape
+}
+
+// rsStructFieldTypes returns a struct body's declared field types: named
+// fields through each declaration's type field, and a tuple struct's
+// positional fields, which the body holds as the types themselves.
+func (c *rsConv) rsStructFieldTypes(body *tree_sitter.Node) []string {
+	if body == nil {
+		return nil
+	}
+	positional := c.kind(body) == "ordered_field_declaration_list"
+	var out []string
+	for _, ch := range c.namedChildren(body) {
+		switch c.kind(ch) {
+		case "visibility_modifier", "attribute_item":
+			continue
+		case "field_declaration":
+			if typ := c.field(ch, "type"); typ != nil {
+				out = append(out, c.text(typ))
+			}
+		default:
+			if positional {
+				out = append(out, c.text(ch))
+			}
+		}
+	}
+	return out
+}
+
+// rsPhantomDataField reports whether a declared field type is the marker, in
+// any of its spellings. A PhantomData field states what a parameter stands for
+// without holding a value of it, so it is not an exposure the impl has to
+// bound.
+func rsPhantomDataField(typ string) bool {
+	t := rustCompactText(typ)
+	for _, prefix := range []string{"core::marker::", "std::marker::", "alloc::marker::", "marker::"} {
+		t = strings.TrimPrefix(t, prefix)
+	}
+	return t == "PhantomData" || strings.HasPrefix(t, "PhantomData<")
+}
+
+// rsTypeNamesParameter reports whether a declared type's text mentions a type
+// parameter by name as a whole identifier: the `T` of `*mut T` or of
+// `Arc<Vec<T>>`, but not the `T` inside `Atom`, and not a lifetime's `a`
+// either -- `'a` names a lifetime parameter and says nothing about what the
+// type holds.
+func rsTypeNamesParameter(typ, name string) bool {
+	if name == "" {
+		return false
+	}
+	runes := []rune(typ)
+	isIdent := func(r rune) bool {
+		return r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+	}
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		if r == '\'' { // a lifetime: skip its name whole
+			i++
+			for i < len(runes) && isIdent(runes[i]) {
+				i++
+			}
+			continue
+		}
+		if !isIdent(r) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(runes) && isIdent(runes[j]) {
+			j++
+		}
+		if string(runes[i:j]) == name {
+			return true
+		}
+		i = j
+	}
+	return false
+}
+
+// rsImplHeldParameters returns which of an impl's declared type parameters the
+// self type's fields hold outside PhantomData, mapped through the self type's
+// arguments so the struct's own parameter names need not match the impl's. A
+// nil return means this file does not pin that set down -- the struct is not
+// declared here, its arguments do not line up with its parameters, or no field
+// holds any of them -- and the caller judges every declared parameter instead:
+// a struct this file cannot read is not evidence of anything, and one whose
+// fields hold none of the parameters is a marker wrapper, whose impl was judged
+// by the declared set before the shape was read and stays judged by it.
+func (c *rsConv) rsImplHeldParameters(n *tree_sitter.Node, params []string) map[string]bool {
+	self := c.field(n, "type")
+	if self == nil {
+		return nil
+	}
+	shape, ok := c.structShapes[lastSeg(c.dotted(self))]
+	if !ok {
+		return nil
+	}
+	args := c.field(self, "type_arguments")
+	if args == nil {
+		return nil
+	}
+	var typeArgs []*tree_sitter.Node
+	for _, a := range namedChildren(args) {
+		if c.kind(a) != "lifetime" {
+			typeArgs = append(typeArgs, a)
+		}
+	}
+	if len(typeArgs) != len(shape.params) {
+		return nil
+	}
+	held := map[string]bool{}
+	for i, arg := range typeArgs {
+		if !shape.fieldParams[shape.params[i]] {
+			continue
+		}
+		for _, p := range params {
+			if rsTypeNamesParameter(c.text(arg), p) {
+				held[p] = true
+			}
+		}
+	}
+	if len(held) == 0 {
+		return nil
+	}
+	return held
+}
+
+// rsImplDischargesMissingBound reports whether a Send or Sync bound this impl
+// attaches to one of its parameters answers for a parameter the self type's
+// fields hold outside PhantomData. A bound on a parameter no field holds is
+// about a marker, and cannot answer for one a field does -- unless the held
+// parameter's own bounds name that marker parameter, the way
+// `M: IOMutex<Expander<EI>>` names EI: a mutex hands the value it wraps across
+// threads, so M is Sync only while Expander<EI> is Send, which holds only
+// while EI is, and a Send or Sync bound on the named parameter is then a
+// licence the impl can read off its own bounds. The naming is transitive
+// through the bounds of every parameter already reached, so a chain of bounds
+// spells a chain of dependence either way. What no held parameter's bounds
+// name answers for nothing: `unsafe impl<T, S> Send for Unordered<T, S> where
+// S: Send + Sentinel` still promises for the T its slab holds, because T's own
+// bounds -- there are none -- never name S.
+func (c *rsConv) rsImplDischargesMissingBound(n *tree_sitter.Node, b rsImplBounds) bool {
+	held := c.rsImplHeldParameters(n, b.params)
+	if held == nil {
+		for _, p := range b.params {
+			if b.bounded[p] {
+				return true
+			}
+		}
+		return false
+	}
+	licensed := map[string]bool{}
+	var visit func(p string)
+	visit = func(p string) {
+		if licensed[p] {
+			return
+		}
+		licensed[p] = true
+		for _, bound := range b.onParam[p] {
+			for _, q := range b.params {
+				if !licensed[q] && rsTypeNamesParameter(bound, q) {
+					visit(q)
+				}
+			}
+		}
+	}
+	for p := range held {
+		visit(p)
+	}
+	for p := range licensed {
+		if b.bounded[p] {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *rsConv) rsUnsafeImplMetadata(n *tree_sitter.Node) []nir.Stmt {
@@ -1007,9 +1266,9 @@ func (c *rsConv) rsUnsafeImplMetadata(n *tree_sitter.Node) []nir.Stmt {
 	}
 	loc := c.loc(n)
 	tokens := []string{"lang=rust", "kind:unsafe_impl", "trait:" + trait}
-	params, bounded := c.rsImplParameterBounds(n)
+	bounds := c.rsImplParameterBounds(n)
 	for _, bound := range []string{"Send", "Sync"} {
-		if bounded[bound] {
+		if bounds.traits[bound] {
 			tokens = append(tokens, "bound:"+bound)
 		}
 	}
@@ -1018,11 +1277,14 @@ func (c *rsConv) rsUnsafeImplMetadata(n *tree_sitter.Node) []nir.Stmt {
 	// A concrete impl asserts thread safety for a fully known type, which is
 	// the ordinary use of an unsafe auto-trait impl. The unsound shape is a
 	// generic one: a parameter the impl cannot see through, with neither a
-	// Send nor a Sync bound of its own. Either bound makes the impl sound
-	// for some exposure of the parameter (a wrapper holding `&T` is Send
-	// when `T: Sync`, one holding `T` when `T: Send`), and the source alone
-	// does not say which exposure applies.
-	if len(params) == 0 || bounded["Send"] || bounded["Sync"] {
+	// Send nor a Sync bound answering for it. Either bound makes the impl
+	// sound for some exposure of the parameter (a wrapper holding `&T` is
+	// Send when `T: Sync`, one holding `T` when `T: Send`), and the source
+	// alone does not say which exposure applies -- but it is a parameter the
+	// fields hold that the bound has to answer for, directly or through the
+	// bounds naming it, which is the judgement rsImplDischargesMissingBound
+	// makes rather than "any parameter bounded".
+	if len(bounds.params) == 0 || c.rsImplDischargesMissingBound(n, bounds) {
 		return out
 	}
 	switch trait {
