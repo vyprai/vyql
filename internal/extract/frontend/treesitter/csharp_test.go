@@ -8,6 +8,7 @@ import (
 
 	"github.com/vyprai/vyql/internal/extract/frontend/treesitter"
 	"github.com/vyprai/vyql/internal/extract/lowering"
+	"github.com/vyprai/vyql/internal/usg"
 )
 
 func TestCSharpExtractsCallsInsidePreprocessorBranches(t *testing.T) {
@@ -329,5 +330,70 @@ class UrlUtil {
 	}
 	if fixed {
 		t.Fatalf("encoded CAS ticket query parameter was marked vulnerable")
+	}
+}
+
+// csLowerFiles extracts and lowers one C# program from the given files, in the scanner's own
+// resolution mode (imports resolved), so a test can ask about the flows the tracer built.
+func csLowerFiles(t *testing.T, files map[string]string) usg.Store {
+	t.Helper()
+	dir := t.TempDir()
+	paths := make([]string, 0, len(files))
+	for name, src := range files {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	prog, err := treesitter.ExtractCSharp(paths, dir)
+	if err != nil {
+		t.Fatalf("ExtractCSharp: %v", err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatalf("Lower: %v", err)
+	}
+	return g
+}
+
+// A generic invocation spells its type arguments inside the callee —
+// `_apiClient.GetAsync<MandateDetailUnion>(id)` — and the callee predicates match whole dotted
+// segments, so a segment carrying `<…>` matches nothing: not the method's declaration (whose
+// name is the bare identifier), not a binding, not a resolution key. No binding could name the
+// call site at all, not even to label the sink where it stands. The type arguments are dropped
+// from the callee name only; the function-scope context tokens keep the spelling as written,
+// which is where a definition asks what a generic argument names
+// (`session.Query<ContentItem, ContentItemIndex>`).
+func TestCSharpGenericInvocationCalleeNameDropsTypeArguments(t *testing.T) {
+	g := csLowerFiles(t, map[string]string{"MandateService.cs": `public class MandateService {
+  private readonly IApiClient _apiClient;
+  public MandateDetailUnion Fetch(string id) {
+    return _apiClient.GetAsync<MandateDetailUnion>(id);
+  }
+}`})
+	calls, _ := g.NodesOfType("code.Call")
+	named, contextSpelled := false, false
+	for _, id := range calls {
+		n, _, _ := g.GetNode(id)
+		if path := n.Prop("callee_path"); strings.Contains(path, "<") || strings.Contains(n.Prop("method"), "<") {
+			t.Fatalf("callee %q / method %q carries its type arguments into the name a binding must match", path, n.Prop("method"))
+		}
+		if n.Prop("callee_path") == "_apiClient.GetAsync" {
+			if m := n.Prop("method"); m != "GetAsync" {
+				t.Fatalf("call %q has method %q", n.Prop("callee_path"), m)
+			}
+			named = true // the call site is named, so a binding can label it
+		}
+		if n.Prop("callee_path") == "analysis.function.context" &&
+			strings.Contains(n.Prop("str_args"), "call_path:_apiClient.GetAsync<MandateDetailUnion>") {
+			contextSpelled = true
+		}
+	}
+	if !named {
+		t.Fatal("the generic invocation was not lowered as a call at all")
+	}
+	if !contextSpelled {
+		t.Fatal("the function context token lost the type arguments the call was spelled with")
 	}
 }
