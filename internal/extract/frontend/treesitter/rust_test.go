@@ -174,6 +174,163 @@ unsafe impl Sync for Marker {}
 	}
 }
 
+func TestRustUnsafeImplBoundOnUnheldParameterDoesNotDischarge(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lib.rs")
+	src := []byte(`
+use core::marker::PhantomData;
+
+pub struct Wrapper<A, B> {
+    handle: *mut B,
+    marker: PhantomData<A>,
+}
+
+pub struct Claim<C, D> {
+    handle: *mut D,
+    marker: PhantomData<C>,
+}
+
+// The Send bound is on A, which no field holds; B is what crosses threads.
+unsafe impl<T: Send, U> Send for Wrapper<T, U> {}
+
+// The same shape through a where clause rather than the parameter list.
+unsafe impl<T, U> Sync for Claim<T, U> where T: Send {}
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := ExtractRust([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countRustAnalysisNodes(nodes, "analysis.rust.unsafe_send_impl_missing_bound") != 1 {
+		t.Fatalf("a Send bound on the PhantomData parameter should not discharge the held one; nodes=%#v", nodes)
+	}
+	if countRustAnalysisNodes(nodes, "analysis.rust.unsafe_sync_impl_missing_bound") != 1 {
+		t.Fatalf("a where-clause Send bound on the PhantomData parameter should not discharge the held one; nodes=%#v", nodes)
+	}
+}
+
+func TestRustUnsafeImplBoundThroughHeldParameterBoundDischarges(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lib.rs")
+	src := []byte(`
+use core::marker::PhantomData;
+
+pub trait ExpanderInterface {}
+pub trait IOMutex<T> {}
+pub trait Sentinel {}
+
+pub struct Expander<EI> {
+    iface: EI,
+}
+
+pub struct ImmediateIO<M, EI>(M, PhantomData<EI>)
+where
+    M: IOMutex<Expander<EI>>,
+    EI: ExpanderInterface;
+
+// EI's own Send is the licence: M's bound names EI, so the Sync promise is
+// conditional on the parameter the field holds.
+unsafe impl<M, EI> Sync for ImmediateIO<M, EI>
+where
+    M: IOMutex<Expander<EI>>,
+    EI: ExpanderInterface + Send,
+{
+}
+
+pub struct PinSlab<T> {
+    inner: Vec<Box<T>>,
+}
+
+pub struct Unordered<F, S>
+where
+    S: Sentinel,
+{
+    slab: PinSlab<F>,
+    _marker: PhantomData<S>,
+}
+
+// S's Send licenses nothing here: the slab holds F, and F's own bounds --
+// there are none -- never name S.
+unsafe impl<T, S> Send for Unordered<T, S> where S: Send + Sentinel {}
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := ExtractRust([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRustAnalysisNode(nodes, "analysis.rust.unsafe_sync_impl_missing_bound") {
+		t.Fatalf("a Send bound on the parameter the held parameter's bound names discharges; nodes=%#v", nodes)
+	}
+	if countRustAnalysisNodes(nodes, "analysis.rust.unsafe_send_impl_missing_bound") != 1 {
+		t.Fatalf("a Send bound on a parameter no held bound names does not discharge; nodes=%#v", nodes)
+	}
+}
+
+func TestRustUnsafeImplBoundOnHeldParameterStillDischarges(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lib.rs")
+	src := []byte(`
+use core::marker::PhantomData;
+
+pub struct Wrapper<A, B> {
+    handle: *mut B,
+    marker: PhantomData<A>,
+}
+
+pub struct Claim<C, D> {
+    handle: *mut D,
+    marker: PhantomData<C>,
+}
+
+unsafe impl<T: Send, U: Send> Send for Wrapper<T, U> {}
+
+unsafe impl<T, U: Sync> Sync for Claim<T, U> where T: Send {}
+
+// No field in this file holds the parameter at all, so the declared set is
+// judged as a whole and the bound still answers for it.
+unsafe impl<T: Send, U> Send for Elsewhere<T, U> {}
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := ExtractRust([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRustAnalysisNode(nodes, "analysis.rust.unsafe_send_impl_missing_bound") ||
+		hasRustAnalysisNode(nodes, "analysis.rust.unsafe_sync_impl_missing_bound") {
+		t.Fatalf("a bound on the held parameter still discharges; nodes=%#v", nodes)
+	}
+}
+
 func TestRustFfiEnumLayoutSpecificObservation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "lib.rs")
