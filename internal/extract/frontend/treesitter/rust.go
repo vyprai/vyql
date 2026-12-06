@@ -210,6 +210,14 @@ func (c *rsConv) stmtH(n *tree_sitter.Node, attrs []string) []nir.Stmt {
 		return c.rsEnumMetadata(n, attrs)
 	case "struct_item":
 		return c.rsStructFieldMetadata(n, attrs)
+	case "macro_invocation":
+		// Item position: the invocation itself still lowers as the call expr()
+		// makes it, and what it declares lowers too (rsMacroFnDecls).
+		out := c.rsMacroFnDecls(n)
+		if meta := c.rsUninitializedMetadata(n); meta != nil {
+			out = append(out, meta...)
+		}
+		return append(out, nir.ExprStmt{Value: c.expr(n)})
 	case "use_declaration", "const_item", "static_item":
 		return nil
 	case "let_declaration":
@@ -256,6 +264,282 @@ func (c *rsConv) stmtH(n *tree_sitter.Node, attrs []string) []nir.Stmt {
 	// a bare tail expression (block value) still matters for taint
 	return []nir.Stmt{nir.ExprStmt{Value: c.expr(n)}}
 }
+
+// rsMacroDecl is one item a macro's token trees declare: a Rust function
+// standing for it, prefixed with the declaration's row in blank lines so the
+// locations it lowers to name real lines in the file the macro is written in.
+type rsMacroDecl struct {
+	src string
+}
+
+// rsMacroItem is a declaration's place among one token-tree level's children:
+// [lo, hi) covers it, name is its function's name, and exactly one of body
+// (the `fn` shape's brace tree) and eq (the `=` of the rule shape) is set.
+type rsMacroItem struct {
+	lo, hi, name, body, eq int
+}
+
+// rsMacroFnDecls lowers the items an item-position `name! { … }` declares.
+// tree-sitter parses macro contents as flat tokens -- the declaration's
+// keyword, its name, its parameter token_tree, its body -- so nothing a macro
+// declares reaches stmtH as an item of its own, and everything written inside
+// one was invisible to every rule: a peg::parser! grammar's rules, or a macro
+// that wraps a whole module's worth of functions. Each declaration is spelled
+// as a Rust function and parsed with a copy of this converter whose src is the
+// snippet -- the copy carries the converter's context (impl header, sibling
+// bodies) but an empty node cache, whose entries are keyed by node id and would
+// otherwise answer for a freed earlier snippet's tree, and the parent's cache
+// stays clean of the snippet's nodes.
+func (c *rsConv) rsMacroFnDecls(n *tree_sitter.Node) []nir.Stmt {
+	// the parser is made before the walk: the walk probes candidate blocks
+	// with it (rsMacroRustBlock) as well as parsing what it collects
+	p := tree_sitter.NewParser()
+	_ = p.SetLanguage(tree_sitter.NewLanguage(tsrust.Language()))
+	defer p.Close()
+	var decls []rsMacroDecl
+	c.rsMacroFnSrcs(lastChildKind(n, "token_tree"), &decls, p)
+	if len(decls) == 0 {
+		return nil
+	}
+	var out []nir.Stmt
+	for _, d := range decls {
+		tree := p.Parse([]byte(d.src), nil)
+		if tree == nil {
+			continue
+		}
+		sub := *c
+		sub.nodeCache = nodeCache{}
+		sub.src = []byte(d.src)
+		for _, ch := range namedChildren(tree.RootNode()) {
+			if sub.kind(ch) == "function_item" {
+				out = append(out, sub.stmtH(ch, nil)...)
+			}
+		}
+		tree.Close()
+	}
+	return out
+}
+
+// rsMacroFnSrcs collects the function sources one token-tree level declares,
+// in source order, recursing into the trees no declaration already covers --
+// the grammar header's own block, a `mod` body spelled inside the macro.
+func (c *rsConv) rsMacroFnSrcs(tt *tree_sitter.Node, out *[]rsMacroDecl, p *tree_sitter.Parser) {
+	kids := children(tt)
+	if len(kids) == 0 {
+		return
+	}
+	var items []rsMacroItem
+	for i := 0; i < len(kids); i++ {
+		if it, ok := c.rsMacroFnItem(kids, i); ok {
+			items = append(items, it)
+			i = it.body // the brace tree is this declaration's last child
+			continue
+		}
+		if it, ok := c.rsMacroRuleItem(kids, i); ok {
+			items = append(items, it)
+		}
+	}
+	// a rule-shaped body runs to the next declaration, or to the end of the level
+	for i := range items {
+		if items[i].eq >= 0 {
+			items[i].hi = len(kids)
+			if i+1 < len(items) {
+				items[i].hi = items[i+1].lo
+			}
+		}
+	}
+	covered := make([]bool, len(kids))
+	for _, it := range items {
+		for j := it.lo; j < it.hi && j < len(kids); j++ {
+			covered[j] = true
+		}
+	}
+	emitted := make([]bool, len(items))
+	for j, ch := range kids {
+		for i, it := range items {
+			if it.lo == j && !emitted[i] {
+				emitted[i] = true
+				if src, ok := c.rsMacroDeclSrc(kids, it, p); ok {
+					*out = append(*out, rsMacroDecl{src: src})
+				}
+			}
+		}
+		if c.kind(ch) == "token_tree" && !covered[j] {
+			c.rsMacroFnSrcs(ch, out, p)
+		}
+	}
+}
+
+// rsMacroFnItem matches an ordinary `fn name (params) … { body }` at kids[i],
+// the `fn` token. A `fn` token that declares nothing -- a function-pointer
+// type in a let or a field, most often -- has no brace tree after it and is
+// left alone.
+func (c *rsConv) rsMacroFnItem(kids []*tree_sitter.Node, i int) (rsMacroItem, bool) {
+	if c.text(kids[i]) != "fn" || i+2 >= len(kids) ||
+		c.kind(kids[i+1]) != "identifier" || !c.rsMacroParams(kids[i+2]) {
+		return rsMacroItem{}, false
+	}
+	for j := i + 3; j < len(kids); j++ {
+		if c.kind(kids[j]) != "token_tree" {
+			continue
+		}
+		if strings.HasPrefix(c.text(kids[j]), "{") {
+			return rsMacroItem{lo: c.rsMacroDeclStart(kids, i), hi: j + 1, name: i + 1, body: j, eq: -1}, true
+		}
+		return rsMacroItem{}, false // a paren or bracket tree comes first: not a body
+	}
+	return rsMacroItem{}, false
+}
+
+// rsMacroRuleItem matches the shape a grammar rule declares itself with,
+// `kw name (params) … = body`, at kids[i], the name. The keyword is whatever
+// identifier stands before the name -- `rule` for peg, and no identifier at all
+// for a DSL that spells a declaration bare -- so no one grammar is named here.
+// The `=` before any further tree is what says this is a declaration and not a
+// call, which is also why a call followed by a block never matches.
+func (c *rsConv) rsMacroRuleItem(kids []*tree_sitter.Node, i int) (rsMacroItem, bool) {
+	if c.kind(kids[i]) != "identifier" || i+1 >= len(kids) || !c.rsMacroParams(kids[i+1]) {
+		return rsMacroItem{}, false
+	}
+	for j := i + 2; j < len(kids); j++ {
+		if c.kind(kids[j]) == "token_tree" {
+			return rsMacroItem{}, false // the body began before any `=`: a call
+		}
+		if c.text(kids[j]) == "=" {
+			// the declaration starts at the keyword when one stands before the
+			// name, and at the name itself otherwise; rsMacroDeclStart backs
+			// over the modifiers from whichever it is
+			first := i
+			if kw := i - 1; kw >= 0 && c.kind(kids[kw]) == "identifier" { // the keyword
+				first = kw
+			}
+			return rsMacroItem{lo: c.rsMacroDeclStart(kids, first), hi: -1, name: i, body: -1, eq: j}, true
+		}
+	}
+	return rsMacroItem{}, false
+}
+
+// rsMacroParams reports whether n is a declaration's parameter tree.
+func (c *rsConv) rsMacroParams(n *tree_sitter.Node) bool {
+	return c.kind(n) == "token_tree" && strings.HasPrefix(c.text(n), "(")
+}
+
+// rsMacroDeclStart backs over the modifiers a declaration carries -- `pub`, or
+// `pub(crate)` -- from its first token, so the declaration keeps the visibility
+// it was written with.
+func (c *rsConv) rsMacroDeclStart(kids []*tree_sitter.Node, first int) int {
+	if first > 1 && c.text(kids[first-2]) == "pub" && c.rsMacroParams(kids[first-1]) {
+		return first - 2
+	}
+	if first > 0 && c.text(kids[first-1]) == "pub" {
+		return first - 1
+	}
+	return first
+}
+
+// rsMacroDeclSrc spells one declaration as Rust. The `fn` shape is taken as
+// written -- it already is Rust. The rule shape is re-spelled as a function
+// whose body carries the declarations its own tokens make (rsMacroBodySrc), so
+// the references a grammar's rules make to each other lower as the calls they
+// are at expansion.
+func (c *rsConv) rsMacroDeclSrc(kids []*tree_sitter.Node, it rsMacroItem, p *tree_sitter.Parser) (string, bool) {
+	w := &rsMacroSrc{}
+	if it.body >= 0 {
+		w.line(rsRow(kids[it.lo]), c.span(kids[it.lo], kids[it.body]))
+		return w.String(), true
+	}
+	head := "fn " + c.slice(kids[it.name], kids[it.eq])
+	if it.name > it.lo && c.kind(kids[it.name-1]) == "identifier" {
+		// the keyword becomes `fn`; the modifiers before it stand as written
+		head = c.slice(kids[it.lo], kids[it.name-1]) + "fn " + c.slice(kids[it.name], kids[it.eq])
+	}
+	w.line(rsRow(kids[it.lo]), head+" {")
+	c.rsMacroBodySrc(kids[it.eq+1:it.hi], w, p)
+	w.line(rsRow(kids[it.hi-1]), "}")
+	return w.String(), true
+}
+
+// rsMacroBodySrc spells the declarations a rule-shaped body's tokens make:
+// every `name(args)` reference in them becomes a call to that name, and every
+// brace-delimited tree that is Rust becomes the block it is -- a grammar
+// action is Rust. One that is not Rust -- a precedence table, say -- is walked
+// for the declarations its own arms make instead. A call's own argument tree
+// and a Rust block's interior are not walked again: both are emitted as
+// written, so what they contain is lowered from itself.
+func (c *rsConv) rsMacroBodySrc(kids []*tree_sitter.Node, w *rsMacroSrc, p *tree_sitter.Parser) {
+	for i := 0; i < len(kids); i++ {
+		if c.kind(kids[i]) != "token_tree" {
+			continue
+		}
+		switch {
+		case c.rsMacroParams(kids[i]):
+			if i > 0 && c.kind(kids[i-1]) == "identifier" {
+				w.line(rsRow(kids[i-1]), c.text(kids[i-1])+c.text(kids[i])+";")
+				continue
+			}
+			c.rsMacroBodySrc(children(kids[i]), w, p) // a group: look inside it
+		case strings.HasPrefix(c.text(kids[i]), "{"):
+			if body, ok := c.rsMacroRustBlock(kids[i], p); ok {
+				w.line(rsRow(kids[i]), body+";")
+				continue
+			}
+			c.rsMacroBodySrc(children(kids[i]), w, p) // not Rust: look inside it
+		default:
+			c.rsMacroBodySrc(children(kids[i]), w, p) // a bracketed set: look inside it
+		}
+	}
+}
+
+// rsMacroRustBlock probes one brace tree with the Rust grammar and returns its
+// text as a block when that is what it is. A grammar's fallible action
+// `{? code }` is Rust once the marker goes, so the marker goes; a tree the
+// grammar cannot take as a block -- a precedence table's arms, most often --
+// is not one and reports false.
+func (c *rsConv) rsMacroRustBlock(tt *tree_sitter.Node, p *tree_sitter.Parser) (string, bool) {
+	block := c.text(tt)
+	if strings.HasPrefix(block, "{?") || strings.HasPrefix(block, "{!") {
+		block = "{" + block[2:]
+	}
+	tree := p.Parse([]byte("fn p() "+block), nil)
+	if tree == nil {
+		return "", false
+	}
+	ok := !tree.RootNode().HasError()
+	tree.Close()
+	return block, ok
+}
+
+// rsMacroSrc builds a source text one line at a time, holding each piece to the
+// row it was written on so the rewrite keeps the locations it lowers to.
+type rsMacroSrc struct {
+	b   strings.Builder
+	row int
+}
+
+// line writes text at row, padding with blank lines down to it.
+func (w *rsMacroSrc) line(row int, text string) {
+	if row > w.row {
+		w.b.WriteString(strings.Repeat("\n", row-w.row))
+		w.row = row
+	}
+	w.b.WriteString(text)
+	w.row += strings.Count(text, "\n")
+}
+
+func (w *rsMacroSrc) String() string { return w.b.String() }
+
+// slice returns the file's bytes from one node's start to another's start;
+// span, from one node's start to another's end.
+func (c *rsConv) slice(from, to *tree_sitter.Node) string {
+	return string(c.src[from.StartByte():to.StartByte()])
+}
+
+func (c *rsConv) span(from, to *tree_sitter.Node) string {
+	return string(c.src[from.StartByte():to.EndByte()])
+}
+
+// rsRow is a node's zero-based row in the file.
+func rsRow(n *tree_sitter.Node) int { return int(n.StartPosition().Row) }
 
 func (c *rsConv) rsUninitializedMetadata(n *tree_sitter.Node) []nir.Stmt {
 	text := c.text(n)
