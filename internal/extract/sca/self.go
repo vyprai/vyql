@@ -84,8 +84,10 @@ func setupKeywordArg(body, key string) (literal, symbol string) {
 		}
 		i += off
 		off = i + len(key)
-		// long_description and package_name are not the name
-		if !identifierBoundary(body, i, off) {
+		// long_description and package_name are not the name, and neither is the word
+		// "name" inside a description string: a keyword argument follows the '(' that
+		// opens the call or a ',' separating it from the one before it.
+		if !identifierBoundary(body, i, off) || !opensArgument(body, i) {
 			continue
 		}
 		j := skipSpace(body, off)
@@ -115,12 +117,32 @@ func setupKeywordArg(body, key string) (literal, symbol string) {
 	return "", ""
 }
 
+// opensArgument reports whether the identifier ending at s[i] is preceded by the
+// delimiter that starts a call argument, so a word inside a value's own text cannot
+// pose as one. Index 0 is the first character of the argument list, which the '('
+// that was cut off to make it used to precede.
+func opensArgument(s string, i int) bool {
+	for i > 0 {
+		switch c := s[i-1]; c {
+		case ' ', '\t', '\r', '\n':
+			i--
+			continue
+		case '(', ',':
+			return true
+		}
+		return false
+	}
+	return true
+}
+
 // assignedLiteral reads `symbol = "literal"` from the same file, which is where a
-// setup.py that hands a name to setup() states the release it builds.
+// setup.py that hands a name to setup() states the release it builds. The symbol has
+// to open the line: an occurrence inside another statement's text is not an
+// assignment to it.
 func assignedLiteral(content, symbol string) string {
 	for _, raw := range strings.Split(content, "\n") {
 		i := strings.Index(raw, symbol)
-		if i < 0 || !identifierBoundary(raw, i, i+len(symbol)) {
+		if i < 0 || strings.TrimSpace(raw[:i]) != "" {
 			continue
 		}
 		j := skipSpace(raw, i+len(symbol))
@@ -145,8 +167,9 @@ func packageModuleVersion(dir, name string) string {
 	const versionAttr = "__version__"
 	for _, raw := range strings.Split(string(b), "\n") {
 		i := strings.Index(raw, versionAttr)
-		// __version_info__ is a tuple, not the release string
-		if i < 0 || !identifierBoundary(raw, i, i+len(versionAttr)) {
+		// __version_info__ is a tuple rather than the release string, and an
+		// occurrence inside another statement's text is not this module's version
+		if i < 0 || strings.TrimSpace(raw[:i]) != "" || !identifierBoundary(raw, i, i+len(versionAttr)) {
 			continue
 		}
 		j := skipSpace(raw, i+len(versionAttr))

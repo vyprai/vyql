@@ -643,6 +643,21 @@ setup(
 	}
 }
 
+// A setup.py that names a module-level constant is stating the release in the same
+// file, one line away from the call that consumes it.
+func TestParseSetupPySelfResolvesInFileConstant(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{"setup.py": `VERSION = '0.12.2'
+
+setup(name='Flask', version=VERSION)
+`})
+	got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py"))
+	want := []Dep{{"flask", "0.12.2"}}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("ParseSetupPySelf() = %+v, want %+v", got, want)
+	}
+}
+
 // A version neither the manifest nor the package module states as a literal is not a
 // version the reader can report: emitting "*" would turn an unread release into an
 // unpinned range, which every min_safe advisory matches.
@@ -658,6 +673,49 @@ func TestParseSetupPySelfSkipsUnresolvableVersion(t *testing.T) {
 	writeTree(t, dir, map[string]string{"setup.py": "setup(name='demo')\n"})
 	if got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py")); len(got) != 0 {
 		t.Fatalf("setup() without a version should emit no dep, got %+v", got)
+	}
+}
+
+// The words "name" and "version" turn up inside the values a setup.py carries too, and
+// a reader that scans for them anywhere would read a description's own text as the
+// distribution's identity. Only a keyword argument of the call is one.
+func TestParseSetupPySelfIgnoresKeywordsInsideValues(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{"setup.py": `setup(
+    name='real-name',
+    version=VERSION,
+    description="the name=spoofed of this distribution",
+    long_description='a version=0.0.0 that is only prose',
+)
+`})
+	got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py"))
+	if len(got) != 0 {
+		t.Fatalf("values carrying the keywords' text must not be read as the identity, got %+v", got)
+	}
+	writeTree(t, dir, map[string]string{"setup.py": `setup(
+    name='real-name',
+    version=VERSION,
+    description="the name=spoofed of this distribution",
+)
+
+VERSION = "1.4.0"
+`})
+	got = ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py"))
+	want := []Dep{{"real-name", "1.4.0"}}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("ParseSetupPySelf() = %+v, want %+v", got, want)
+	}
+}
+
+// An __version__ that is not this module's own statement is not its release: the
+// regex a setup.py hunts the module with mentions the attribute by name.
+func TestPackageModuleVersionIgnoresEmbeddedAttribute(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"pkg/__init__.py": "pattern = r'__version__ = \"([^\"]*)\"'\n",
+	})
+	if got := packageModuleVersion(dir, "pkg"); got != "" {
+		t.Fatalf("a pattern naming __version__ is not a version, got %q", got)
 	}
 }
 
