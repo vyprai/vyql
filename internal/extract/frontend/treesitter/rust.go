@@ -2,6 +2,8 @@ package treesitter
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -38,6 +40,12 @@ type rsConv struct {
 	// (rsImplDischargesMissingBound), which is why the pass fills it before
 	// the module is walked.
 	structShapes map[string]rsStructShape
+	// traitSupertraits indexes every trait declaration in the scan by name,
+	// with the supertraits its header states. A named bound on an impl's type
+	// parameter carries those with it (rsCollectParameterBounds), and the
+	// declaration is routinely in another file of the crate, which is why the
+	// index is built once in ExtractRust rather than per file.
+	traitSupertraits map[string]rsTraitSupertraits
 	// commandGates holds the string members of every compile-time string-array
 	// const and static the file declares (name -> members), and
 	// rootSubcommands holds the command names the clap subcommand enum a
@@ -56,14 +64,20 @@ var rsFormatMacros = map[string]bool{
 
 // ExtractRust parses Rust files into one NIR Program (one module per file).
 func ExtractRust(files []string, root string) (nir.Program, error) {
-	mods := parseModules(files, root,
+	// The trait index runs first because a module's bounds are read against it,
+	// and its digest becomes the parse-cache key extension: a module body now
+	// depends on declarations in files it never mentions, and a cached body
+	// built against a different set of them has to miss.
+	traitSupertraits, keyExtra := rsCollectTraitSupertraits(files)
+	mods := parseModulesKeyed(files, root,
 		func() *tree_sitter.Parser {
 			p := tree_sitter.NewParser()
 			_ = p.SetLanguage(tree_sitter.NewLanguage(tsrust.Language()))
 			return p
 		},
+		keyExtra,
 		func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool) {
-			c := &rsConv{src: src, file: rel, key: moduleKey(root, abs, ".rs")}
+			c := &rsConv{src: src, file: rel, key: moduleKey(root, abs, ".rs"), traitSupertraits: traitSupertraits}
 			c.rsCollectRefcountDrops(tree.RootNode())
 			c.rsCollectStructShapes(tree.RootNode())
 			c.commandGates, c.rootSubcommands = c.rsCollectCommandGates(tree.RootNode())
@@ -932,14 +946,348 @@ func dedupeStrings(values []string) []string {
 	return out
 }
 
+// rsTraitSupertraits is what the frontend can read of a named trait's
+// declaration: the supertraits its header states, and whether the scan declares
+// the name more than once with different supertrait sets.
+type rsTraitSupertraits struct {
+	supers    []string
+	ambiguous bool
+}
+
+// rsTraitDeclPattern finds a trait declaration's name. Only the keyword names a
+// declaration -- `impl Ctx for X` and `dyn Ctx` spell the name without it -- so
+// a match is a candidate declaration, and rsTraitDeclLinePrefixOK is what keeps
+// prose out of one.
+var rsTraitDeclPattern = regexp.MustCompile(`\btrait\s+([A-Za-z_][A-Za-z0-9_]*)`)
+
+// rsTraitModifiers are the keywords a trait declaration can be preceded by on
+// its own line. Anything else in front of the keyword -- a doc comment's ///,
+// the tail of a block comment, a macro's brace -- means the match is not a
+// declaration this scan can read.
+var rsTraitModifiers = map[string]bool{"pub": true, "unsafe": true, "auto": true}
+
+// rsCollectTraitSupertraits indexes, by name, every trait declaration the scan
+// can read, with the supertraits that declaration's header states. A trait and
+// the unsafe auto-trait impl bounded by it are routinely declared in different
+// files of one crate -- rusb's UsbContext lives in context.rs while Device<T>'s
+// impls live in device.rs -- so the index spans the scan and not the file. This
+// is a byte scan rather than a parse because the parse is the cost the cache
+// exists to avoid paying twice.
+//
+// The second return is the cache-key extension a Rust module's body now depends
+// on besides its own bytes. It is nil while no trait in the scan implies Send or
+// Sync through its supertraits, which is the common case and leaves every
+// parse-cache key exactly as it was.
+func rsCollectTraitSupertraits(files []string) (map[string]rsTraitSupertraits, []byte) {
+	idx := map[string]rsTraitSupertraits{}
+	for _, f := range files {
+		src, err := readFile(f)
+		if err != nil {
+			continue
+		}
+		for _, loc := range rsTraitDeclPattern.FindAllSubmatchIndex(src, -1) {
+			if !rsTraitDeclLinePrefixOK(src, loc[0]) {
+				continue
+			}
+			rsRecordTraitSupertraits(idx, string(src[loc[2]:loc[3]]),
+				rsTraitHeaderSupertraits(src[loc[3]:]))
+		}
+	}
+	return idx, rsAutoTraitIndexKey(idx)
+}
+
+// rsRecordTraitSupertraits folds one declaration into the index. A name the scan
+// declares twice with different supertraits is marked ambiguous rather than
+// merged: two crates can carry the same base name, and a licence read off the
+// wrong declaration would silence a promise the right one never covers.
+func rsRecordTraitSupertraits(idx map[string]rsTraitSupertraits, name string, supers []string) {
+	prev, seen := idx[name]
+	if !seen {
+		idx[name] = rsTraitSupertraits{supers: supers}
+		return
+	}
+	if prev.ambiguous || rsSameNameSet(prev.supers, supers) {
+		return
+	}
+	idx[name] = rsTraitSupertraits{supers: prev.supers, ambiguous: true}
+}
+
+func rsSameNameSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := map[string]bool{}
+	for _, name := range a {
+		set[name] = true
+	}
+	for _, name := range b {
+		if !set[name] {
+			return false
+		}
+	}
+	return true
+}
+
+// rsAutoTraitSupertrait reports which thread-safety auto traits a named trait
+// requires of its implementors, through the supertraits its declaration lists
+// and the supertraits those name in turn. A trait the scan does not declare, or
+// declares ambiguously, answers for nothing -- an unread declaration is not
+// evidence, and neither is a name standing for two of them.
+func rsAutoTraitSupertrait(idx map[string]rsTraitSupertraits, name string) (send, sync bool) {
+	visited := map[string]bool{}
+	queue := []string{name}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		switch cur {
+		case "Send":
+			send = true
+		case "Sync":
+			sync = true
+		}
+		decl, ok := idx[cur]
+		if !ok || decl.ambiguous {
+			continue
+		}
+		queue = append(queue, decl.supers...)
+	}
+	return send, sync
+}
+
+// rsAutoTraitIndexKey digests every trait whose declaration implies Send or
+// Sync, with the traits it implies. That set is exactly what a Rust module's
+// body can now depend on besides its own bytes, so folding it into the
+// parse-cache key keeps a module built against one set of declarations from
+// being replayed against another -- a fix that adds the bounds to a trait's
+// supertraits has to reach the impl in the next file over, not only in the next
+// clean cache.
+func rsAutoTraitIndexKey(idx map[string]rsTraitSupertraits) []byte {
+	type implication struct {
+		name       string
+		send, sync bool
+	}
+	var found []implication
+	for name := range idx {
+		if send, sync := rsAutoTraitSupertrait(idx, name); send || sync {
+			found = append(found, implication{name: name, send: send, sync: sync})
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i].name < found[j].name })
+	h := sha256.New()
+	for _, im := range found {
+		h.Write([]byte(im.name))
+		h.Write([]byte{0, 'S', 0})
+		if im.send {
+			h.Write([]byte{'1'})
+		}
+		if im.sync {
+			h.Write([]byte{'1'})
+		}
+		h.Write([]byte{0})
+	}
+	return h.Sum(nil)
+}
+
+// rsTraitDeclLinePrefixOK reports whether the `trait` keyword at at is preceded
+// on its own line by nothing but visibility and modifier keywords, which a
+// declaration is and a comment is not.
+func rsTraitDeclLinePrefixOK(src []byte, at int) bool {
+	start := at
+	for start > 0 && src[start-1] != '\n' {
+		start--
+	}
+	for _, field := range strings.Fields(string(src[start:at])) {
+		if rsTraitModifiers[field] || (strings.HasPrefix(field, "pub(") && strings.HasSuffix(field, ")")) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// rsTraitHeaderSupertraits reads the supertraits a `trait NAME` header states
+// for its implementors: the bound list after the colon, and the `where Self:`
+// predicate when the header carries one instead. Bounds on the trait's own type
+// parameters stay out -- `trait Hotplug<T: UsbContext>` constrains T, not the
+// type implementing Hotplug -- which is why the generic list is stepped over by
+// angle depth rather than read through.
+func rsTraitHeaderSupertraits(rest []byte) []string {
+	header := rest[:rsTraitHeaderEnd(rest)]
+	depth, colon, where := 0, -1, -1
+	for i := 0; i < len(header); i++ {
+		switch header[i] {
+		case '<':
+			depth++
+		case '>':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 && colon < 0 && !rsColonPair(header, i) {
+				colon = i
+			}
+		}
+		if depth == 0 && rsHeaderWord(header, i, "where") {
+			where = i
+			break
+		}
+	}
+	var out []string
+	if colon >= 0 {
+		end := len(header)
+		if where > colon {
+			end = where
+		}
+		out = append(out, rsSupertraitNames(header[colon+1:end])...)
+	}
+	if where >= 0 {
+		out = append(out, rsWhereSelfSupertraits(header[where:])...)
+	}
+	return out
+}
+
+// rsTraitHeaderEnd returns the offset of the header's opening brace, which is
+// where the trait's body -- default methods, associated types, everything that
+// is not a bound on the implementor -- begins.
+func rsTraitHeaderEnd(rest []byte) int {
+	depth := 0
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '<':
+			depth++
+		case '>':
+			if depth > 0 {
+				depth--
+			}
+		case '{':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(rest)
+}
+
+// rsWhereSelfSupertraits reads the bounds a where clause puts on Self, the other
+// spelling of a supertrait (`trait Ctx where Self: Send`). The clause's other
+// predicates constrain the trait's own parameters and say nothing about the type
+// implementing it.
+func rsWhereSelfSupertraits(clause []byte) []string {
+	for i := 0; i < len(clause); i++ {
+		if !rsHeaderWord(clause, i, "Self") {
+			continue
+		}
+		j := i + len("Self")
+		for j < len(clause) && (clause[j] == ' ' || clause[j] == '\t' || clause[j] == '\n' || clause[j] == '\r') {
+			j++
+		}
+		if j >= len(clause) || clause[j] != ':' || rsColonPair(clause, j) {
+			continue
+		}
+		start, depth := j+1, 0
+		for end := start; end < len(clause); end++ {
+			switch clause[end] {
+			case '<':
+				depth++
+			case '>':
+				if depth > 0 {
+					depth--
+				}
+			case ',':
+				if depth == 0 {
+					return rsSupertraitNames(clause[start:end])
+				}
+			}
+		}
+		return rsSupertraitNames(clause[start:])
+	}
+	return nil
+}
+
+// rsSupertraitNames returns the trait names a bound list carries, at its top
+// level: `Clone + Sized + libusb::Ctx<'a>` is Clone, Sized and Ctx, the path's
+// prefix dropped and the generic arguments not read at all.
+func rsSupertraitNames(bounds []byte) []string {
+	var out []string
+	depth := 0
+	for i := 0; i < len(bounds); {
+		switch c := bounds[i]; {
+		case c == '<':
+			depth++
+			i++
+		case c == '>':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case depth > 0:
+			i++
+		case rsIdentStart(c):
+			j := i + 1
+			for j < len(bounds) && rsIdentPart(bounds[j]) {
+				j++
+			}
+			// a path prefix (`libusb::Ctx`) names the module, not the trait
+			if j+1 < len(bounds) && bounds[j] == ':' && bounds[j+1] == ':' {
+				i = j + 2
+				continue
+			}
+			out = append(out, string(bounds[i:j]))
+			i = j
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// rsHeaderWord reports whether word starts at i as a whole word.
+func rsHeaderWord(src []byte, i int, word string) bool {
+	if i+len(word) > len(src) || string(src[i:i+len(word)]) != word {
+		return false
+	}
+	if i > 0 && rsIdentPart(src[i-1]) {
+		return false
+	}
+	if i+len(word) < len(src) && rsIdentPart(src[i+len(word)]) {
+		return false
+	}
+	return true
+}
+
+// rsColonPair reports whether the colon at i is one half of a `::` path
+// separator rather than the start of a bound list.
+func rsColonPair(src []byte, i int) bool {
+	if i+1 < len(src) && src[i+1] == ':' {
+		return true
+	}
+	return i > 0 && src[i-1] == ':'
+}
+
+func rsIdentStart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func rsIdentPart(c byte) bool {
+	return rsIdentStart(c) || (c >= '0' && c <= '9')
+}
+
 // rsImplBounds is what an impl's own parameter list and where clause say
 // about the type parameters it declares: their names, which of them carry a
-// thread-safety auto-trait bound (Send, Sync) of their own, which of the two
-// traits those bounds name, and the text of every bound attached to each one.
-// Only bounds attached to a parameter the impl itself declares count: a bound
-// on an associated type (`where R::GuardMarker: Send`) constrains a
-// projection, not the parameter, and a bound on some other type constrains
-// nothing this impl is generic over.
+// thread-safety auto-trait bound (Send, Sync) of their own -- written on the
+// parameter or supplied by a named bound's declaration, which lists Send or
+// Sync among its supertraits -- which of the two traits those bounds name, and
+// the text of every bound attached to each one. Only bounds attached to a
+// parameter the impl itself declares count: a bound on an associated type
+// (`where R::GuardMarker: Send`) constrains a projection, not the parameter,
+// and a bound on some other type constrains nothing this impl is generic over.
 type rsImplBounds struct {
 	params  []string
 	bounded map[string]bool
@@ -992,7 +1340,11 @@ func (c *rsConv) rsImplParameterBounds(n *tree_sitter.Node) rsImplBounds {
 // rsCollectParameterBounds records, for the parameter a trait-bound list is
 // attached to, whether it names Send or Sync, which of the two it named, and
 // each bound's text -- a later judgement reads that text to see which other
-// parameters a parameter's own bounds make its safety depend on.
+// parameters a parameter's own bounds make its safety depend on. A bound that
+// names another trait counts as far as that trait's declaration carries Send or
+// Sync as a supertrait: `T: Ctx` with `trait Ctx: Send` makes T Send, which is
+// the shape a fix takes when it moves the bounds off the impl and onto the
+// trait every implementor already has to satisfy.
 func (c *rsConv) rsCollectParameterBounds(bounds *tree_sitter.Node, param string, b rsImplBounds) {
 	if bounds == nil || c.kind(bounds) != "trait_bounds" {
 		return
@@ -1003,12 +1355,25 @@ func (c *rsConv) rsCollectParameterBounds(bounds *tree_sitter.Node, param string
 		}
 		name := c.text(bound)
 		b.onParam[param] = append(b.onParam[param], name)
+		if i := strings.IndexByte(name, '<'); i >= 0 {
+			name = name[:i] // `Ctx<u8>` is bound by Ctx
+		}
 		if i := strings.LastIndex(name, "::"); i >= 0 {
 			name = name[i+2:]
 		}
 		if name == "Send" || name == "Sync" {
 			b.bounded[param] = true
 			b.traits[name] = true
+			continue
+		}
+		if send, sync := rsAutoTraitSupertrait(c.traitSupertraits, name); send || sync {
+			b.bounded[param] = true
+			if send {
+				b.traits["Send"] = true
+			}
+			if sync {
+				b.traits["Sync"] = true
+			}
 		}
 	}
 }
