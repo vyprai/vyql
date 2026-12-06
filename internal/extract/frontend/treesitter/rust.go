@@ -385,13 +385,14 @@ func (c *rsConv) rsMacroRuleItem(kids []*tree_sitter.Node, i int) (rsMacroItem, 
 			return rsMacroItem{}, false // the body began before any `=`: a call
 		}
 		if c.text(kids[j]) == "=" {
-			lo := i
+			// the declaration starts at the keyword when one stands before the
+			// name, and at the name itself otherwise; rsMacroDeclStart backs
+			// over the modifiers from whichever it is
+			first := i
 			if kw := i - 1; kw >= 0 && c.kind(kids[kw]) == "identifier" { // the keyword
-				lo = c.rsMacroDeclStart(kids, kw)
-			} else {
-				lo = c.rsMacroDeclStart(kids, i)
+				first = kw
 			}
-			return rsMacroItem{lo: lo, hi: -1, name: i, body: -1, eq: j}, true
+			return rsMacroItem{lo: c.rsMacroDeclStart(kids, first), hi: -1, name: i, body: -1, eq: j}, true
 		}
 	}
 	return rsMacroItem{}, false
