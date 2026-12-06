@@ -205,7 +205,7 @@ func (c *swConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 				Value: nir.Call{Callee: nir.Name{ID: "url_scheme_input", Loc: L}, Path: "url_scheme_input", Method: "url_scheme_input", Loc: L}}
 			body = append([]nir.Stmt{seed}, body...)
 		}
-		return []nir.Stmt{nir.FuncDef{Name: name, Params: params, ParamTypes: paramTypes, Body: body, Loc: L}}
+		return []nir.Stmt{nir.FuncDef{Name: name, Params: params, ParamTypes: paramTypes, Body: body, Loc: L, Exported: c.swPublic(n)}}
 	case "property_declaration":
 		v := c.field(n, "value")
 		if v == nil {
@@ -336,6 +336,26 @@ func (c *swConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 		return []nir.Stmt{c.swSwitch(n)}
 	}
 	return nil
+}
+
+// swPublic reports the declaration's own access-level statement. Swift's default
+// is `internal` — module-visible, not part of the module's public API — so only an
+// explicit `public` or `open` marks the declaration exported. A modifier list with
+// no visibility modifier (`final`, `static`, attributes) is still internal.
+func (c *swConv) swPublic(n *tree_sitter.Node) bool {
+	for _, mods := range c.namedChildren(n) {
+		if c.kind(mods) != "modifiers" {
+			continue
+		}
+		for _, m := range c.namedChildren(mods) {
+			if c.kind(m) != "visibility_modifier" {
+				continue
+			}
+			return c.text(m) == "public" || c.text(m) == "open"
+		}
+		return false
+	}
+	return false
 }
 
 func (c *swConv) swBody(n *tree_sitter.Node) *tree_sitter.Node {
