@@ -586,6 +586,247 @@ func TestRubygemsGemspecAdvisoryMatch(t *testing.T) {
 	}
 }
 
+// A Python distribution's own release is declared in the setup.py it ships: the
+// name and version handed to setup(). The version is often not written there as a
+// literal but single-sourced from the distribution's own package module, which is
+// the practice setuptools documents, so the reader has to follow it there.
+func TestParseSetupPySelfResolvesSingleSourcedVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"setup.py": `from setuptools import setup
+
+version_regex = r'__version__ = ["\']([^"\']*)["\']'
+with open('certifi/__init__.py') as f:
+    text = f.read()
+    match = re.search(version_regex, text)
+
+    if match:
+        VERSION = match.group(1)
+    else:
+        raise RuntimeError("No version number found!")
+
+setup(
+    name='certifi',
+    version=VERSION,
+    description='Python package for providing Mozilla\'s CA Bundle.',
+    packages=[
+        'certifi',
+    ],
+    package_dir={'certifi': 'certifi'},
+    package_data={'certifi': ['*.pem', 'py.typed']},
+)
+`,
+		"certifi/__init__.py": "from .core import contents, where\n\n__all__ = [\"contents\", \"where\"]\n__version__ = \"2022.09.24\"\n",
+	})
+	got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py"))
+	want := []Dep{{"certifi", "2022.09.24"}}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("ParseSetupPySelf() = %+v, want %+v", got, want)
+	}
+}
+
+// The release a setup.py states as a literal is read straight from the manifest.
+func TestParseSetupPySelfLiteralVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{"setup.py": `from setuptools import setup
+
+setup(
+    name='Flask',
+    version='0.12.2',
+    install_requires=['Werkzeug>=0.14'],
+)
+`})
+	got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py"))
+	want := []Dep{{"flask", "0.12.2"}}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("ParseSetupPySelf() = %+v, want %+v", got, want)
+	}
+}
+
+// A setup.py that names a module-level constant is stating the release in the same
+// file, one line away from the call that consumes it.
+func TestParseSetupPySelfResolvesInFileConstant(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{"setup.py": `VERSION = '0.12.2'
+
+setup(name='Flask', version=VERSION)
+`})
+	got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py"))
+	want := []Dep{{"flask", "0.12.2"}}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("ParseSetupPySelf() = %+v, want %+v", got, want)
+	}
+}
+
+// A version neither the manifest nor the package module states as a literal is not a
+// version the reader can report: emitting "*" would turn an unread release into an
+// unpinned range, which every min_safe advisory matches.
+func TestParseSetupPySelfSkipsUnresolvableVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"setup.py":         "setup(name='demo', version=os.environ['BUILD_VERSION'])\n",
+		"demo/__init__.py": "__version_info__ = (1, 2, 3)\n",
+	})
+	if got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py")); len(got) != 0 {
+		t.Fatalf("unresolvable version should emit no dep, got %+v", got)
+	}
+	writeTree(t, dir, map[string]string{"setup.py": "setup(name='demo')\n"})
+	if got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py")); len(got) != 0 {
+		t.Fatalf("setup() without a version should emit no dep, got %+v", got)
+	}
+}
+
+// The words "name" and "version" turn up inside the values a setup.py carries too, and
+// a reader that scans for them anywhere would read a description's own text as the
+// distribution's identity. Only a keyword argument of the call is one.
+func TestParseSetupPySelfIgnoresKeywordsInsideValues(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{"setup.py": `setup(
+    name='real-name',
+    version=VERSION,
+    description="the name=spoofed of this distribution",
+    long_description='a version=0.0.0 that is only prose',
+)
+`})
+	got := ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py"))
+	if len(got) != 0 {
+		t.Fatalf("values carrying the keywords' text must not be read as the identity, got %+v", got)
+	}
+	writeTree(t, dir, map[string]string{"setup.py": `setup(
+    name='real-name',
+    version=VERSION,
+    description="the name=spoofed of this distribution",
+)
+
+VERSION = "1.4.0"
+`})
+	got = ParseSetupPySelf(filepath.Join(dir, "setup.py"), read(t, dir, "setup.py"))
+	want := []Dep{{"real-name", "1.4.0"}}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("ParseSetupPySelf() = %+v, want %+v", got, want)
+	}
+}
+
+// An __version__ that is not this module's own statement is not its release: the
+// regex a setup.py hunts the module with mentions the attribute by name.
+func TestPackageModuleVersionIgnoresEmbeddedAttribute(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"pkg/__init__.py": "pattern = r'__version__ = \"([^\"]*)\"'\n",
+	})
+	if got := packageModuleVersion(dir, "pkg"); got != "" {
+		t.Fatalf("a pattern naming __version__ is not a version, got %q", got)
+	}
+}
+
+// The repository being scanned is often the affected package itself, and a package
+// declares no dependency on itself: certifi's clone carries no install_requires and
+// no requirements.txt, so before the self-declaration reached the graph no advisory
+// for certifi could match any scan of it.
+func TestApplyDiscoversSetupPySelfDeclaredVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"setup.py": `from setuptools import setup
+
+version_regex = r'__version__ = ["\']([^"\']*)["\']'
+with open('certifi/__init__.py') as f:
+    text = f.read()
+    match = re.search(version_regex, text)
+
+    if match:
+        VERSION = match.group(1)
+    else:
+        raise RuntimeError("No version number found!")
+
+setup(
+    name='certifi',
+    version=VERSION,
+    packages=['certifi'],
+)
+`,
+		"certifi/__init__.py": "__version__ = \"2022.09.24\"\n",
+		"certifi/core.py":     "import os\n",
+	})
+	g := usg.NewInMemStore()
+	Apply(g, []string{dir})
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found *usg.Node
+	for i, n := range nodes {
+		if n.Type == "sbom.PackageVersion" && n.Prop("name") == "certifi" {
+			found = &nodes[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("no sbom.PackageVersion node for certifi; nodes = %+v", nodes)
+	}
+	for _, tc := range []struct{ key, want string }{
+		{"eco", "pypi"},
+		{"version", "2022.09.24"},
+		{"purl", "pkg:pypi/certifi@2022.09.24"},
+		{"loc", "setup.py:certifi"},
+	} {
+		if got := found.Prop(tc.key); got != tc.want {
+			t.Errorf("node %s = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+}
+
+// The advisory match the self-declaration exists to feed: a distribution's own
+// release joins the same reputation pipeline its dependencies do, so a min_safe
+// entry reports the affected revision and clears the one that ships the fix.
+func TestSetupPySelfAdvisoryMatch(t *testing.T) {
+	SetSCADataForTest(nil, nil,
+		map[string]map[string][]advisoryEntry{"pypi": {
+			"certifi": {{Version: "*", ID: "CVE-2022-23491", MinSafe: "2022.12.07"}},
+		}}, nil)
+	defer SetSCADataForTest(nil, nil, nil, nil)
+
+	cases := []struct {
+		version string
+		want    int // vulnerable nodes
+	}{
+		{"2022.09.24", 1}, // the release the advisory covers
+		{"2022.12.07", 0}, // the fix release
+	}
+	for _, tc := range cases {
+		g := usg.NewInMemStore()
+		if err := BuildSBOM(g, "pypi", []Dep{{"certifi", tc.version}}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := Analyze(g, "pypi"); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(packageIDsWithToken(t, g, "status=vulnerable")); got != tc.want {
+			t.Errorf("certifi %s: vulnerable nodes = %d, want %d", tc.version, got, tc.want)
+		}
+	}
+}
+
+func writeTree(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func read(t *testing.T, dir, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func packageIDsWithToken(t *testing.T, g usg.Store, token string) []string {
 	t.Helper()
 	nodes, err := g.AllNodes()

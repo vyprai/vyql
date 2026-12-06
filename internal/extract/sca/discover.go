@@ -14,21 +14,27 @@ import (
 // A pattern is a basename, unless it starts with "*": the remainder is then a
 // filename suffix, for manifests named after the package they describe — a gem's
 // gemspec is netaddr.gemspec, so no basename could name it.
+//
+// self, where it is set, reads the identity the manifest declares about the project
+// itself rather than about what it depends on. A package declares no dependency on
+// itself, so without it a repository that IS the affected release produces no sbom
+// node an advisory for that package could match.
 var manifestParsers = []struct {
 	pattern string
 	eco     string
 	parse   func(string) []Dep
+	self    func(path, content string) []Dep
 }{
-	{"requirements.txt", "pypi", ParseRequirements},
-	{"setup.py", "pypi", ParseSetupPy},
-	{"setup.cfg", "pypi", ParseSetupCfg},
-	{"package.json", "npm", ParsePackageJSON},
-	{".npmrc", "npm", ParseNpmrc},
-	{"composer.lock", "php", ParseComposerLock},
-	{"go.mod", "go", ParseGoMod},
-	{"pom.xml", "maven", ParsePomXML},
-	{"cargo.lock", "git", ParseCargoLockGit},
-	{"*.gemspec", "rubygems", ParseGemspec},
+	{"requirements.txt", "pypi", ParseRequirements, nil},
+	{"setup.py", "pypi", ParseSetupPy, ParseSetupPySelf},
+	{"setup.cfg", "pypi", ParseSetupCfg, nil},
+	{"package.json", "npm", ParsePackageJSON, nil},
+	{".npmrc", "npm", ParseNpmrc, nil},
+	{"composer.lock", "php", ParseComposerLock, nil},
+	{"go.mod", "go", ParseGoMod, nil},
+	{"pom.xml", "maven", ParsePomXML, nil},
+	{"cargo.lock", "git", ParseCargoLockGit, nil},
+	{"*.gemspec", "rubygems", ParseGemspec, nil},
 }
 
 // Apply discovers dependency manifests under the scanned paths, adds SBOM nodes to the graph,
@@ -52,6 +58,9 @@ func Apply(g usg.Store, paths []string) {
 					continue
 				}
 				deps := mp.parse(string(b))
+				if mp.self != nil {
+					deps = append(deps, mp.self(f, string(b))...)
+				}
 				if len(deps) == 0 {
 					continue
 				}
