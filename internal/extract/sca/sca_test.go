@@ -483,6 +483,109 @@ func TestLinkReachabilityUsesImportNodesAndEdges(t *testing.T) {
 	}
 }
 
+func TestParseGemspecSelfDeclaredVersion(t *testing.T) {
+	got := ParseGemspec(`# build install with:  gem build netaddr.gemspec
+Gem::Specification.new do |s|
+    s.name      =   "netaddr"
+    s.version   =   '1.5.3'
+    s.date      =  "2021-10-07"
+    s.files = Dir['lib/*.rb'] + Dir['test/*']
+    s.extra_rdoc_files  =   ["README.md", "changelog"]
+    s.add_runtime_dependency "shellwords", "~> 1.0"
+end
+`)
+	want := []Dep{{"netaddr", "1.5.3"}}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("ParseGemspec() = %+v, want %+v", got, want)
+	}
+}
+
+// A version the file does not state as a literal is not a version the reader can
+// report: emitting "*" would turn an unread release into an unpinned range, which
+// every min_safe advisory matches.
+func TestParseGemspecSkipsNonLiteralVersion(t *testing.T) {
+	got := ParseGemspec(`Gem::Specification.new do |spec|
+  spec.name = "netaddr"
+  spec.version = NetAddr::VERSION
+end
+`)
+	if len(got) != 0 {
+		t.Fatalf("gemspec with a constant version should emit no dep, got %+v", got)
+	}
+}
+
+// A gem's own release is declared in the gemspec it ships, named for the gem, so
+// the discovery walk has to find it by suffix rather than by basename. Without a
+// rubygems row in the manifest table the version never becomes an sbom node, and
+// no advisory can match a gem that is the repository being scanned.
+func TestApplyDiscoversRubygemsGemspec(t *testing.T) {
+	dir := t.TempDir()
+	gemspec := `Gem::Specification.new do |s|
+    s.name      =   "netaddr"
+    s.version   =   "1.5.2"
+    s.files = Dir['lib/*.rb'] + Dir['test/*']
+end
+`
+	if err := os.WriteFile(filepath.Join(dir, "netaddr.gemspec"), []byte(gemspec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := usg.NewInMemStore()
+	Apply(g, []string{dir})
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found *usg.Node
+	for i, n := range nodes {
+		if n.Type == "sbom.PackageVersion" && n.Prop("name") == "netaddr" {
+			found = &nodes[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("no sbom.PackageVersion node for netaddr; nodes = %+v", nodes)
+	}
+	for _, tc := range []struct{ key, want string }{
+		{"eco", "rubygems"},
+		{"version", "1.5.2"},
+		{"purl", "pkg:rubygems/netaddr@1.5.2"},
+		{"loc", "netaddr.gemspec:netaddr"},
+	} {
+		if got := found.Prop(tc.key); got != tc.want {
+			t.Errorf("node %s = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+}
+
+// The advisory match the gemspec exists to feed: the version a gem declares about
+// itself joins the same reputation pipeline every other ecosystem's manifest does.
+func TestRubygemsGemspecAdvisoryMatch(t *testing.T) {
+	SetSCADataForTest(nil, nil,
+		map[string]map[string][]advisoryEntry{"rubygems": {
+			"netaddr": {{Version: "*", ID: "CVE-2019-17383", MinSafe: "1.5.3"}},
+		}}, nil)
+	defer SetSCADataForTest(nil, nil, nil, nil)
+
+	cases := []struct {
+		version string
+		want    int // vulnerable nodes
+	}{
+		{"1.5.2", 1}, // the release the advisory covers
+		{"1.5.3", 0}, // the fix release
+	}
+	for _, tc := range cases {
+		g := usg.NewInMemStore()
+		if err := BuildSBOM(g, "rubygems", []Dep{{"netaddr", tc.version}}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := Analyze(g, "rubygems"); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(packageIDsWithToken(t, g, "status=vulnerable")); got != tc.want {
+			t.Errorf("netaddr %s: vulnerable nodes = %d, want %d", tc.version, got, tc.want)
+		}
+	}
+}
+
 func packageIDsWithToken(t *testing.T, g usg.Store, token string) []string {
 	t.Helper()
 	nodes, err := g.AllNodes()

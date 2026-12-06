@@ -460,6 +460,62 @@ type composerPackage struct {
 	Version string `json:"version"`
 }
 
+// ParseGemspec reads a gem's self-declared identity from a .gemspec: the name and
+// version assigned inside its Gem::Specification block. A gem declares its own
+// release in the gemspec it ships rather than in a lockfile, and that version
+// string is what a rubygems advisory names. Only literal assignments are read —
+// `s.version = NetAddr::VERSION` is resolved by Ruby at build time, and a release
+// whose version the reader cannot see must not be reported as an unpinned range,
+// so a gemspec without a literal version yields no Dep at all.
+func ParseGemspec(content string) []Dep {
+	var name, version string
+	for _, raw := range strings.Split(content, "\n") {
+		attr, value, ok := gemspecAssignment(raw)
+		if !ok {
+			continue
+		}
+		switch attr {
+		case "name":
+			name = NormalizePackageName(value)
+		case "version":
+			version = strings.TrimSpace(value)
+		}
+	}
+	if name == "" || version == "" {
+		return nil
+	}
+	return []Dep{{name, version}}
+}
+
+// gemspecAssignment reads one `s.attr = "literal"` line, returning the attribute
+// and the literal's value. The block variable is the author's to choose (s, spec,
+// gem), so the receiver is left unconstrained; the value must be a quoted string,
+// because only a quoted string states the release this file builds.
+func gemspecAssignment(line string) (attr, value string, ok bool) {
+	eq := strings.IndexByte(line, '=')
+	if eq < 0 {
+		return "", "", false
+	}
+	// a comparison or hash rocket is not an assignment
+	if eq+1 < len(line) && strings.IndexByte("=<>!~", line[eq+1]) >= 0 {
+		return "", "", false
+	}
+	target := strings.TrimSpace(line[:eq])
+	dot := strings.LastIndexByte(target, '.')
+	if dot <= 0 || dot == len(target)-1 {
+		return "", "", false
+	}
+	attr = target[dot+1:]
+	if attr != "name" && attr != "version" {
+		return "", "", false
+	}
+	literals := quotedLiterals(line[eq+1:])
+	if len(literals) == 0 {
+		return "", "", false
+	}
+	return attr, literals[0], true
+}
+
 // ParsePomXML reads declared dependencies from a Maven POM, naming each one by its
 // full coordinate "groupId:artifactId" because that is how the Maven ecosystem
 // identifies a package. Maven projects overwhelmingly hold the release in a
