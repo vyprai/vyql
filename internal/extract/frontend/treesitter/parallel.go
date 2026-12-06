@@ -35,7 +35,22 @@ func parseModules(
 	newParser func() *tree_sitter.Parser,
 	build func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool),
 ) []nir.Module {
-	return parseModulesBounded(files, root, newParser, nil, nil, build)
+	return parseModulesBounded(files, root, newParser, nil, nil, nil, build)
+}
+
+// parseModulesKeyed is parseModules for a frontend whose module bodies depend on
+// more than each file's own bytes -- on an index built from the whole file set,
+// say. keyExtra is hashed into every cache key the pass derives, so a module
+// built against one value of it is never replayed under another; nil keeps the
+// keys, and the warm-scan hits, a self-contained frontend gets.
+func parseModulesKeyed(
+	files []string,
+	root string,
+	newParser func() *tree_sitter.Parser,
+	keyExtra []byte,
+	build func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool),
+) []nir.Module {
+	return parseModulesBounded(files, root, newParser, nil, nil, keyExtra, build)
 }
 
 // parseModulesPreprocess is parseModules with a source-rewriting pass in front
@@ -48,7 +63,7 @@ func parseModulesPreprocess(
 	preprocess func([]byte) []byte,
 	build func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool),
 ) []nir.Module {
-	return parseModulesBounded(files, root, newParser, preprocess, nil, build)
+	return parseModulesBounded(files, root, newParser, preprocess, nil, nil, build)
 }
 
 // parseBound is one file's parse under a resident-memory bound: it parses src
@@ -65,17 +80,19 @@ func parseUnbounded(p *tree_sitter.Parser, src []byte) (*tree_sitter.Tree, bool)
 
 // parseModulesBounded is the one loop the wrappers above feed: parse files
 // concurrently, optionally rewriting each file's bytes (preprocess) and
-// bounding each parse (bound). A bound parse that is halted returns no tree
-// and the file is skipped — the same outcome as a file that cannot be read —
-// after the parser is reset, because a halted parse leaves the parser
-// mid-document and the next file's parse would resume it instead of starting
-// fresh.
+// bounding each parse (bound). keyExtra extends every cache key with what the
+// module bodies depend on besides their own file. A bound parse that is halted
+// returns no tree and the file is skipped — the same outcome as a file that
+// cannot be read — after the parser is reset, because a halted parse leaves the
+// parser mid-document and the next file's parse would resume it instead of
+// starting fresh.
 func parseModulesBounded(
 	files []string,
 	root string,
 	newParser func() *tree_sitter.Parser,
 	preprocess func([]byte) []byte,
 	bound parseBound,
+	keyExtra []byte,
 	build func(src []byte, abs, rel string, tree *tree_sitter.Tree) (nir.Module, bool),
 ) []nir.Module {
 	n := len(files)
@@ -103,7 +120,7 @@ func parseModulesBounded(
 	// (changed/new files) fall through to read+parse below.
 	var stubs map[string]nir.Module
 	if cache != nil {
-		stubs = cache.PrefetchStubs(root, files)
+		stubs = cache.PrefetchStubs(root, files, keyExtra)
 	}
 	var next int64 = -1
 	var wg sync.WaitGroup
@@ -136,10 +153,10 @@ func parseModulesBounded(
 				// folds in root+abs so the cached module's path-derived Key/File are correct.
 				var key string
 				if cache != nil {
-					key = cache.Key(root, files[i], src)
+					key = cache.Key(root, files[i], src, keyExtra)
 					if m, hit := cache.Get(key); hit {
 						mods[i], ok[i] = moduleStub(m, key), true
-						cache.PutStat(root, files[i], key, m) // refresh stat→header for next time
+						cache.PutStat(root, files[i], key, m, keyExtra) // refresh stat→header for next time
 						continue
 					}
 				}
@@ -176,7 +193,7 @@ func parseModulesBounded(
 						} else {
 							mods[i] = m
 						}
-						cache.PutStat(root, files[i], key, m)
+						cache.PutStat(root, files[i], key, m, keyExtra)
 					} else {
 						mods[i] = m
 					}

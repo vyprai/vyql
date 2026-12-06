@@ -3,10 +3,12 @@ package treesitter
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/vyprai/vyql/internal/extract/lowering"
+	"github.com/vyprai/vyql/internal/extract/parsecache"
 	"github.com/vyprai/vyql/internal/usg"
 )
 
@@ -329,6 +331,317 @@ unsafe impl<T: Send, U> Send for Elsewhere<T, U> {}
 		hasRustAnalysisNode(nodes, "analysis.rust.unsafe_sync_impl_missing_bound") {
 		t.Fatalf("a bound on the held parameter still discharges; nodes=%#v", nodes)
 	}
+}
+
+// rustFiles writes name→src into dir and returns the paths, so a test can hand
+// ExtractRust the multi-file crate the trait index exists to read.
+func rustFiles(t *testing.T, dir string, files map[string]string) []string {
+	t.Helper()
+	var paths []string
+	for name, src := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func rustNodes(t *testing.T, files []string, dir string) []usg.Node {
+	t.Helper()
+	prog, err := ExtractRust(files, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nodes
+}
+
+// The shape a fix takes when it moves the bounds off the impl and onto the
+// trait: rusb's UsbContext is declared in context.rs while Device<T>'s impls
+// live in device.rs, so the declaration has to be resolved across files to be
+// read at all.
+func TestRustUnsafeImplNamedBoundResolvingToSupertraitDischarges(t *testing.T) {
+	dir := t.TempDir()
+	nodes := rustNodes(t, rustFiles(t, dir, map[string]string{
+		"src/context.rs": `
+use std::sync::Arc;
+
+pub struct Context {
+    inner: Arc<ContextInner>,
+}
+
+struct ContextInner {
+    raw: *mut u8,
+}
+
+unsafe impl Sync for Context {}
+unsafe impl Send for Context {}
+
+pub trait Hotplug<T: UsbContext> {
+    fn device_arrived(&mut self, device: Device<T>);
+}
+
+pub trait UsbContext: Clone + Sized + Send + Sync {
+    fn as_raw(&self) -> *mut u8;
+}
+`,
+		"src/device.rs": `
+use crate::UsbContext;
+
+pub struct Device<T: UsbContext> {
+    context: T,
+    device: *mut u8,
+}
+
+unsafe impl<T: UsbContext> Send for Device<T> {}
+unsafe impl<T: UsbContext> Sync for Device<T> {}
+`,
+	}), dir)
+	if hasRustAnalysisNode(nodes, "analysis.rust.unsafe_send_impl_missing_bound") ||
+		hasRustAnalysisNode(nodes, "analysis.rust.unsafe_sync_impl_missing_bound") {
+		t.Fatalf("a named bound whose trait requires Send and Sync discharges; nodes=%#v", nodes)
+	}
+}
+
+// The same files with the trait still saying nothing about thread safety: the
+// promise is unconditional and has to keep reporting.
+func TestRustUnsafeImplNamedBoundWithoutAutoTraitSupertraitStillReports(t *testing.T) {
+	dir := t.TempDir()
+	nodes := rustNodes(t, rustFiles(t, dir, map[string]string{
+		"src/context.rs": `
+pub trait UsbContext: Clone + Sized {
+    fn as_raw(&self) -> *mut u8;
+}
+`,
+		"src/device.rs": `
+use crate::UsbContext;
+
+pub struct Device<T: UsbContext> {
+    context: T,
+    device: *mut u8,
+}
+
+unsafe impl<T: UsbContext> Send for Device<T> {}
+unsafe impl<T: UsbContext> Sync for Device<T> {}
+`,
+	}), dir)
+	if countRustAnalysisNodes(nodes, "analysis.rust.unsafe_send_impl_missing_bound") != 1 ||
+		countRustAnalysisNodes(nodes, "analysis.rust.unsafe_sync_impl_missing_bound") != 1 {
+		t.Fatalf("a named bound whose trait requires nothing of thread safety still reports; nodes=%#v", nodes)
+	}
+}
+
+// A supertrait reached through another named supertrait, and the where-clause
+// spelling of one, carry the same requirement as a direct one.
+func TestRustUnsafeImplSupertraitThroughNamedSupertraitDischarges(t *testing.T) {
+	dir := t.TempDir()
+	nodes := rustNodes(t, rustFiles(t, dir, map[string]string{
+		"src/traits.rs": `
+pub trait Raw: Send {}
+
+pub trait Ctx<T>: Clone + Raw {}
+
+pub trait Scope where Self: Sync {}
+`,
+		"src/handle.rs": `
+use crate::{Ctx, Scope};
+
+pub struct Handle<C> {
+    ctx: C,
+}
+
+unsafe impl<C: Ctx<u8>> Send for Handle<C> {}
+unsafe impl<S: Scope> Sync for Handle<S> {}
+`,
+	}), dir)
+	if hasRustAnalysisNode(nodes, "analysis.rust.unsafe_send_impl_missing_bound") ||
+		hasRustAnalysisNode(nodes, "analysis.rust.unsafe_sync_impl_missing_bound") {
+		t.Fatalf("a bound naming a trait that requires the auto trait through another supertrait discharges; nodes=%#v", nodes)
+	}
+}
+
+// A bound on the trait's own type parameter constrains the parameter, not the
+// type implementing the trait, so it licenses nothing here.
+func TestRustUnsafeImplTraitParameterBoundIsNotASupertrait(t *testing.T) {
+	dir := t.TempDir()
+	nodes := rustNodes(t, rustFiles(t, dir, map[string]string{
+		"src/context.rs": `
+pub trait UsbContext: Clone + Sized + Send + Sync {
+    fn as_raw(&self) -> *mut u8;
+}
+
+pub trait Hotplug<T: UsbContext> {
+    fn device_arrived(&mut self, device: *mut u8);
+}
+`,
+		"src/hotplug.rs": `
+use crate::Hotplug;
+
+pub struct Registration<H> {
+    callback: H,
+}
+
+unsafe impl<H: Hotplug<u8>> Send for Registration<H> {}
+`,
+	}), dir)
+	if countRustAnalysisNodes(nodes, "analysis.rust.unsafe_send_impl_missing_bound") != 1 {
+		t.Fatalf("a bound on the trait's own parameter is not a supertrait of the trait; nodes=%#v", nodes)
+	}
+}
+
+// Two declarations of one name with different supertraits answer for neither:
+// the scan cannot say which one a bound names.
+func TestRustUnsafeImplAmbiguouslyDeclaredTraitDoesNotDischarge(t *testing.T) {
+	dir := t.TempDir()
+	nodes := rustNodes(t, rustFiles(t, dir, map[string]string{
+		"src/a.rs": `
+pub trait Ctx: Clone + Sized + Send + Sync {
+    fn as_raw(&self) -> *mut u8;
+}
+`,
+		"src/b.rs": `
+pub trait Ctx: Clone + Sized {
+    fn reset(&self);
+}
+`,
+		"src/device.rs": `
+use crate::Ctx;
+
+pub struct Device<T: Ctx> {
+    context: T,
+}
+
+unsafe impl<T: Ctx> Send for Device<T> {}
+`,
+	}), dir)
+	if countRustAnalysisNodes(nodes, "analysis.rust.unsafe_send_impl_missing_bound") != 1 {
+		t.Fatalf("an ambiguously declared trait does not discharge; nodes=%#v", nodes)
+	}
+}
+
+// A module's bounds are now read against declarations in files it never
+// mentions, so its cached body has to stop being replayed the moment one of
+// those declarations changes -- the fix that quiets an impl is written in the
+// trait's file, not the impl's.
+func TestRustTraitSupertraitChangeIsNotServedFromTheParseCache(t *testing.T) {
+	dir := t.TempDir()
+	traits := filepath.Join(dir, "traits.rs")
+	device := filepath.Join(dir, "device.rs")
+	if err := os.WriteFile(device, []byte(`
+use crate::Ctx;
+
+pub struct Device<T: Ctx> {
+    context: T,
+}
+
+unsafe impl<T: Ctx> Send for Device<T> {}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	declare := func(supertraits string) {
+		t.Helper()
+		if err := os.WriteFile(traits, []byte("pub trait Ctx: "+supertraits+" {\n    fn as_raw(&self) -> *mut u8;\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := parsecache.OpenTransient(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenTransient: %v", err)
+	}
+	restore := parsecache.SetShared(c)
+	t.Cleanup(func() {
+		restore()
+		_ = c.Close()
+	})
+
+	declare("Clone + Sized")
+	if got := countRustAnalysisNodes(rustCachedNodes(t, []string{traits, device}, dir, c), "analysis.rust.unsafe_send_impl_missing_bound"); got != 1 {
+		t.Fatalf("first scan: %d missing-bound observations, want 1", got)
+	}
+	declare("Clone + Sized + Send + Sync")
+	if got := countRustAnalysisNodes(rustCachedNodes(t, []string{traits, device}, dir, c), "analysis.rust.unsafe_send_impl_missing_bound"); got != 0 {
+		t.Fatalf("second scan replayed a module built against the old declaration: %d missing-bound observations", got)
+	}
+}
+
+// rustCachedNodes is rustNodes for a scan whose modules come back as cache
+// stubs: the lowerer is handed the cache so it can decode the bodies on demand.
+func rustCachedNodes(t *testing.T, files []string, dir string, c *parsecache.Cache) []usg.Node {
+	t.Helper()
+	prog, err := ExtractRust(files, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.LowerTypedDeferred(prog, true, nil, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := g.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nodes
+}
+
+// The header reader is what keeps a licence honest: a bound on the trait's own
+// type parameter is not a supertrait, and prose in front of the keyword is not
+// a declaration.
+func TestRustTraitDeclarationSupertraits(t *testing.T) {
+	cases := []struct {
+		src  string
+		want []string
+	}{
+		{"pub trait Ctx: Clone + Sized + Send + Sync {\n    fn as_raw(&self);\n}\n", []string{"Clone", "Sized", "Send", "Sync"}},
+		{"pub trait Ctx: Clone + Sized {\n    fn as_raw(&self);\n}\n", []string{"Clone", "Sized"}},
+		{"pub trait Ctx {\n    fn as_raw(&self);\n}\n", nil},
+		// a bound on the trait's own parameter, in either spelling, constrains
+		// the parameter and not the type implementing the trait
+		{"pub trait Foo<T> where T: Send {}\n", nil},
+		{"pub trait Hotplug<T: UsbContext> {}\n", nil},
+		{"pub trait Foo<T: Iterator<Item = u8>>: Clone {}\n", []string{"Clone"}},
+		// the where-clause spelling of a supertrait, and a predicate beside it
+		{"pub trait Scope where Self: Sync {}\n", []string{"Sync"}},
+		{"pub trait Scope<T> where T: Clone, Self: Sync {}\n", []string{"Sync"}},
+		// paths and generic arguments in a supertrait list
+		{"pub trait Ctx: libusb::Raw<u8> + Send {}\n", []string{"Raw", "Send"}},
+		{"pub trait Ctx<'a>: Raw<'a> + Send {}\n", []string{"Raw", "Send"}},
+		{"unsafe auto trait Ctx: Send {}\n", []string{"Send"}},
+		// prose is not a declaration
+		{"/// trait Ctx: Send\npub trait Ctx {}\n", nil},
+		{"/* trait Ctx: Send */\npub trait Ctx {}\n", nil},
+	}
+	for _, c := range cases {
+		src := []byte(c.src)
+		var got []string
+		for _, loc := range rsTraitDeclPattern.FindAllSubmatchIndex(src, -1) {
+			if !rsTraitDeclLinePrefixOK(src, loc[0]) {
+				continue
+			}
+			got = append(got, rsTraitHeaderSupertraits(src[loc[3]:])...)
+		}
+		if strings.Join(rsSortedNames(got), ",") != strings.Join(rsSortedNames(c.want), ",") {
+			t.Errorf("%q: supertraits = %v, want %v", c.src, got, c.want)
+		}
+	}
+}
+
+func rsSortedNames(names []string) []string {
+	out := append([]string(nil), names...)
+	sort.Strings(out)
+	return out
 }
 
 func TestRustFfiEnumLayoutSpecificObservation(t *testing.T) {
