@@ -9,8 +9,16 @@ import (
 func readFile(path string) ([]byte, error) { return os.ReadFile(path) }
 
 // skipDirs are directories never worth scanning (deps, build output, VCS).
+//
+// dist is deliberately not among them: the name is shared by build output and
+// by imported source — the BSD trees vendor whole upstreams under
+// external/<category>/<pkg>/dist, so every file a scan of one has to read sits
+// under a dist — and a directory name cannot tell the two apart. Per-file gates
+// can: the size ceiling and the minified-bundle filter judge a committed
+// bundle by its content, so a dist tree is walked and each file in it takes
+// those gates like any other.
 var skipDirs = map[string]bool{
-	"vendor": true, "node_modules": true, ".git": true, "dist": true,
+	"vendor": true, "node_modules": true, ".git": true,
 	"build": true, "target": true, "__pycache__": true, ".venv": true,
 	"venv": true, "testdata": true,
 }
@@ -162,8 +170,10 @@ func shouldSkipDir(root, path, name string) bool {
 	}
 	// Build output is skipped because nothing in it is source, with one
 	// exception: a package's staging tree can hold the only copy of its polkit
-	// authorization rules (zincati ships dist/polkit-1/rules.d/*.rules), which
-	// are policy this walk is the only reader of. Probing one path is a stat;
+	// authorization rules (zincati stages dist/polkit-1/rules.d/*.rules), which
+	// are policy this walk is the only reader of. A dist tree is walked whole
+	// now, so the probe earns its stat on the names still skipped here, where
+	// the same staging layout can appear. Probing one path is a stat;
 	// descending without the probe would read every build tree as source.
 	if stagesPolkitRules(path) {
 		return false
