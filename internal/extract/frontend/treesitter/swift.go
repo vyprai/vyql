@@ -181,7 +181,9 @@ func (c *swConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 	L := c.loc(n)
 	switch c.kind(n) {
 	case "class_declaration", "protocol_declaration", "extension_declaration", "enum_declaration":
-		return []nir.Stmt{nir.ClassDef{Name: c.text(c.field(n, "name")), Body: c.decls(c.swBody(n)), Loc: L}}
+		body := c.swBody(n)
+		return []nir.Stmt{nir.ClassDef{Name: c.text(c.field(n, "name")), Body: c.swDeclsPropertiesFirst(body),
+			Members: c.swStoredProperties(body), Loc: L}}
 	case "function_declaration", "init_declaration", "deinit_declaration":
 		name := c.text(c.field(n, "name"))
 		pairs := c.paramPairs(n)
@@ -225,6 +227,15 @@ func (c *swConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 		result := c.expr(resultNode)
 		if nm := c.assignTargetName(target); nm != "" {
 			out := []nir.Stmt{nir.Assign{Targets: []string{nm}, Value: result}}
+			return append(out, c.trailingLambdaStmts(resultNode)...)
+		}
+		// member write `obj.prop = v` (any spelled receiver, `self` included): model as a
+		// path call with Method="" so the value flows into a write node path mappings can
+		// match and into the receiver's field slot — the modeling C#/JS/Kotlin use. Without
+		// it the store is dropped and only the value expression survives the lowering.
+		if nav := c.swAssignTarget(target); nav != nil {
+			out := []nir.Stmt{nir.ExprStmt{Value: nir.Call{Callee: c.expr(nav), Args: []nir.Expr{result},
+				Path: c.dotted(nav), Method: "", Loc: L}}}
 			return append(out, c.trailingLambdaStmts(resultNode)...)
 		}
 		out := []nir.Stmt{nir.ExprStmt{Value: result}}
@@ -364,6 +375,66 @@ func (c *swConv) swBody(n *tree_sitter.Node) *tree_sitter.Node {
 		case "function_body", "class_body", "enum_class_body", "protocol_body", "statements":
 			return ch
 		}
+	}
+	return nil
+}
+
+// swStoredProperties returns the stored-property names declared directly in a type body, so a
+// bare member reference in a method resolves to the class's storage (`this.<member>`): the
+// lowerer's class-wide element slots are what join a write in one method to a read in another
+// that no call edge connects. Same contract as the C# collector.
+func (c *swConv) swStoredProperties(body *tree_sitter.Node) []string {
+	if body == nil {
+		return nil
+	}
+	var out []string
+	for _, m := range c.namedChildren(body) {
+		if c.kind(m) != "property_declaration" {
+			continue
+		}
+		if nm := c.bindingName(c.field(m, "name")); nm != "" {
+			out = append(out, nm)
+		}
+	}
+	return out
+}
+
+// swDeclsPropertiesFirst lowers a type body with its property declarations ahead of every
+// other member. A property initializer cannot reference `self` — Swift rejects it — so its
+// lowering is order-independent; but the class-scope binding it creates is what a bare
+// member reference inside a method resolves to, and a method textually ahead of the
+// property would otherwise miss that binding and land on a different slot than the methods
+// after it. Lowering properties first gives every method of the type the same storage.
+func (c *swConv) swDeclsPropertiesFirst(body *tree_sitter.Node) []nir.Stmt {
+	if body == nil {
+		return nil
+	}
+	var props, rest []nir.Stmt
+	for _, ch := range c.namedChildren(body) {
+		if c.kind(ch) == "property_declaration" {
+			props = append(props, c.stmt(ch)...)
+		} else {
+			rest = append(rest, c.stmt(ch)...)
+		}
+	}
+	return append(props, rest...)
+}
+
+// swAssignTarget returns the navigation expression a dotted assignment target writes to
+// (`self.prop = v`, `obj.prop = v`, `obj?.prop = v`), or nil for every other target shape.
+func (c *swConv) swAssignTarget(target *tree_sitter.Node) *tree_sitter.Node {
+	if target == nil {
+		return nil
+	}
+	if c.kind(target) == "directly_assignable_expression" {
+		k := c.namedChildren(target)
+		if len(k) != 1 {
+			return nil
+		}
+		target = k[0]
+	}
+	if c.kind(target) == "navigation_expression" {
+		return target
 	}
 	return nil
 }
@@ -654,8 +725,15 @@ func (c *swConv) expr(n *tree_sitter.Node) nir.Expr {
 	}
 	L := c.loc(n)
 	switch c.kind(n) {
-	case "simple_identifier", "self_expression", "super_expression":
+	case "simple_identifier", "super_expression":
 		return nir.Name{ID: c.text(n), Loc: L}
+	case "self_expression":
+		// Swift spells the implicit receiver `self`, but it is still the implicit-this case: the
+		// signature carries no self parameter. The lowerer keys a class's shared storage node
+		// (and every isSelfName check) on "this", so that is the NIR spelling `self.p = v` in one
+		// method needs to reach a read of `p` in another. Call/selector paths are built from the
+		// raw text, so a callee still reads `self.data.append` to the data.
+		return nir.Name{ID: "this", Loc: L}
 	case "boolean_literal", "nil_literal":
 		return nir.Const{Loc: L, Value: c.text(n)}
 	case "integer_literal", "real_literal", "hex_literal", "oct_literal", "bin_literal":
