@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/vyprai/vyql/internal/extract/frontend/treesitter"
+	"github.com/vyprai/vyql/internal/extract/lowering"
 	"github.com/vyprai/vyql/internal/extract/nir"
 )
 
@@ -217,5 +218,100 @@ func f(_ mu: NSLock) {
 		if c, ok := es.Value.(nir.Call); ok && c.Path == "mu.unlock" {
 			t.Error("deferred call was also lowered inline at the defer statement")
 		}
+	}
+}
+
+// TestSwiftPublicDeclarationMarksFuncDefExported pins the access-level statement on
+// the FuncDef: Swift's default is `internal`, so only `public`/`open` is the public
+// API. Every other level — including an absent modifier list — is not.
+func TestSwiftPublicDeclarationMarksFuncDefExported(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.swift")
+	src := `public func recordMetric(name: String) { submit(name) }
+open func startAdapter(label value: String) { submit(value) }
+final public func flush(tag: String) { submit(tag) }
+@discardableResult
+public func emit(event: String) -> String { return event }
+
+func helper(input: String) { submit(input) }
+private func secret(token: String) { submit(token) }
+internal func moduleOnly(x: String) { submit(x) }
+fileprivate func localOnly(y: String) { submit(y) }
+static public func shared(z: String) { submit(z) }
+
+public class Collector {
+    public func submitPublic(payload: String) { submit(payload) }
+    func submitInternal(payload: String) { submit(payload) }
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prog, err := treesitter.ExtractSwift([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		fn   string
+		want bool
+	}{
+		{"recordMetric", true},
+		{"startAdapter", true},
+		{"flush", true},
+		{"emit", true},
+		{"shared", true},
+		{"submitPublic", true},
+		{"helper", false},
+		{"secret", false},
+		{"moduleOnly", false},
+		{"localOnly", false},
+		{"submitInternal", false},
+	} {
+		fn, ok := findFuncDef(prog, tc.fn)
+		if !ok {
+			t.Fatalf("function %q not lowered", tc.fn)
+		}
+		if fn.Exported != tc.want {
+			t.Errorf("%s Exported = %v, want %v", tc.fn, fn.Exported, tc.want)
+		}
+	}
+}
+
+// TestSwiftPublicAPIParamCarriesExportedProp checks the fact survives lowering onto
+// the code.Param node — the prop the library param-source applicator gates on when
+// labelling public-API parameters code.ExternalEntryInput.
+func TestSwiftPublicAPIParamCarriesExportedProp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.swift")
+	src := `public func recordMetric(name: String) { submit(name) }
+func helper(input: String) { submit(input) }
+
+public class Client {
+    public init(token: String) { submit(token) }
+    init() {}
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prog, err := treesitter.ExtractSwift([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := lowering.Lower(prog, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !paramIsPublicEntry(g, "recordMetric", "name") {
+		t.Error("recordMetric's `name` param does not carry exported=true; a public API parameter is an entry point")
+	}
+	if paramIsPublicEntry(g, "helper", "input") {
+		t.Error("helper's `input` param carries exported=true; an internal function is not part of the public API")
+	}
+	// init_declaration is its own grammar kind; its parameters are entry points too.
+	if !paramIsPublicEntry(g, "init", "token") {
+		t.Error("Client's `public init` token param does not carry exported=true")
 	}
 }
