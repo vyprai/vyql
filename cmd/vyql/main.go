@@ -955,10 +955,12 @@ func run(paths []string, rulesPath, format, profileName string, opts scanRunOpti
 		build := extract.Options{BindingOverlay: opts.BindingOverlay, Excludes: opts.Excludes}
 		// A target too large to hold as one graph inside the ceiling is scanned as several.
 		// Not when the run needs the graph itself (the flag reports, -stats): those serialise
-		// one store, and there is no one store to hand them. graph-json is the exception: its
-		// document is a projection of the graph — functions, call edges, findings — and
-		// projections of partitions merge, so a graph-json run without the flag reports or
-		// -stats is scanned as several documents of which one is printed.
+		// one graph, and per-partition counts are not the whole-clone counts they promise, so
+		// the run builds its one graph in the in-RAM store (see holdOneGraphInRAM), where it
+		// either completes inside the ceiling or is stopped at the watchdog. graph-json is
+		// the exception: its document is a projection of the graph — functions, call edges,
+		// findings — and projections of partitions merge, so a graph-json run without the
+		// flag reports or -stats is scanned as several documents of which one is printed.
 		codemapParts := format == "graph-json" && !wantsFlags && !opts.ShowStats
 		var parts []map[string]bool
 		if !needsGraph || codemapParts {
