@@ -286,10 +286,15 @@ type rsMacroItem struct {
 // one was invisible to every rule: a peg::parser! grammar's rules, or a macro
 // that wraps a whole module's worth of functions. Each declaration is spelled
 // as a Rust function and parsed with a copy of this converter whose src is the
-// snippet -- the copy carries the converter's context (impl header, sibling
-// bodies) but an empty node cache, whose entries are keyed by node id and would
-// otherwise answer for a freed earlier snippet's tree, and the parent's cache
-// stays clean of the snippet's nodes.
+// snippet -- the copy carries the converter's tree-independent context (impl
+// header, struct shapes, trait supertraits, command gates, refcount drops) but
+// clears tree-bound state: an empty node cache (whose entries are keyed by node
+// id and would otherwise answer for a freed earlier snippet's tree), nil
+// siblings (whose AST nodes hold byte offsets into the parent file's src, not
+// the snippet's), and a fresh calleeFacts map so nothing in the snippet can
+// mutate the parent's memoised facts. The file-scoped matchSubjects counter is
+// synced back after each snippet so __vyql_matchN locals stay unique across the
+// file.
 func (c *rsConv) rsMacroFnDecls(n *tree_sitter.Node) []nir.Stmt {
 	// the parser is made before the walk: the walk probes candidate blocks
 	// with it (rsMacroRustBlock) as well as parsing what it collects
@@ -310,11 +315,14 @@ func (c *rsConv) rsMacroFnDecls(n *tree_sitter.Node) []nir.Stmt {
 		sub := *c
 		sub.nodeCache = nodeCache{}
 		sub.src = []byte(d.src)
+		sub.siblings = nil
+		sub.calleeFacts = map[string][]string{}
 		for _, ch := range namedChildren(tree.RootNode()) {
 			if sub.kind(ch) == "function_item" {
 				out = append(out, sub.stmtH(ch, nil)...)
 			}
 		}
+		c.matchSubjects = sub.matchSubjects
 		tree.Close()
 	}
 	return out

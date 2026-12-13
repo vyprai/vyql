@@ -1,6 +1,7 @@
 package treesitter
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -438,4 +439,134 @@ func rustComparesToZero(fn nir.FuncDef) bool {
 		}
 	}
 	return false
+}
+
+// A macro-declared function is parsed against its own snippet buffer, so the
+// converter lowering it must never inherit parent-file sibling AST nodes (whose
+// byte offsets point into the full file, past the end of the snippet) or share
+// the parent's calleeFacts memoisation map.
+func TestRustMacroItemDoesNotLeakParentSiblingsOrPoisonCalleeFacts(t *testing.T) {
+	padding := strings.Repeat("// padding line pushing beta's byte offsets well past the macro snippet length\n", 40)
+	src := `fn early(y: &str) { verify_early(y); }
+
+wrapping! {
+    fn alpha(x: &str) {
+        early(x);
+        beta(x);
+    }
+}
+` + padding + `
+fn caller(x: &str) {
+    early(x);
+    beta(x);
+}
+
+fn beta(y: &str) {
+    verify_target(y);
+}
+`
+	fns := rustFuncDefs(t, src)
+	for _, name := range []string{"early", "alpha", "caller", "beta"} {
+		if _, ok := fns[name]; !ok {
+			t.Fatalf("expected function %q to lower, got %v", name, rustFuncNames(fns))
+		}
+	}
+	if !rustCallsPath(fns["alpha"], "beta") {
+		t.Fatalf("alpha lost its call to beta; calls = %v", rustFnCalls(fns["alpha"]))
+	}
+	callerTokens := rustFnContextArgs(fns["caller"])
+	for _, want := range []string{"callee:call=verify_early", "callee:call=verify_target"} {
+		if !slices.Contains(callerTokens, want) {
+			t.Fatalf("caller lost delegated callee fact %q (calleeFacts poisoned?); tokens=%q", want, callerTokens)
+		}
+	}
+	for _, tok := range rustFnContextArgs(fns["alpha"]) {
+		if strings.HasPrefix(tok, "callee:") {
+			t.Fatalf("macro-declared alpha unexpectedly carried parent-file delegated fact %q", tok)
+		}
+	}
+}
+
+// rustFnContextArgs returns the string arguments of the analysis.function.context
+// call emitted in fn's body.
+func rustFnContextArgs(fn nir.FuncDef) []string {
+	var out []string
+	for _, st := range fn.Body {
+		es, ok := st.(nir.ExprStmt)
+		if !ok {
+			continue
+		}
+		call, ok := es.Value.(nir.Call)
+		if !ok || call.Path != "analysis.function.context" {
+			continue
+		}
+		for _, arg := range call.Args {
+			if c, ok := arg.(nir.Const); ok {
+				out = append(out, c.Value)
+			}
+		}
+	}
+	return out
+}
+
+// Match scrutinee locals (__vyql_matchN) are file-scoped, so lowering macro
+// snippets must advance the file's matchSubjects counter rather than copying
+// it by value and minting colliding local names across snippets and outer code.
+func TestRustMacroItemMatchSubjectsStayUniqueAcrossFile(t *testing.T) {
+	src := `
+fn before(v: Option<i32>) -> i32 {
+    match v {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+wrapping! {
+    fn inside_a(v: Option<i32>) -> i32 {
+        match v {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+
+    fn inside_b(v: Option<i32>) -> i32 {
+        match v {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+}
+
+fn after(v: Option<i32>) -> i32 {
+    match v {
+        Some(n) => n,
+        None => 0,
+    }
+}
+`
+	fns := rustFuncDefs(t, src)
+	seen := map[string]string{}
+	for _, name := range []string{"before", "inside_a", "inside_b", "after"} {
+		fn, ok := fns[name]
+		if !ok {
+			t.Fatalf("expected function %q to lower, got %v", name, rustFuncNames(fns))
+		}
+		var matches []string
+		for _, st := range rustBodyStmts(fn) {
+			sw, ok := st.(nir.Switch)
+			if !ok {
+				continue
+			}
+			if nm, ok := sw.Subject.(nir.Name); ok && strings.HasPrefix(nm.ID, "__vyql_match") {
+				matches = append(matches, nm.ID)
+			}
+		}
+		if len(matches) != 1 {
+			t.Fatalf("function %q: expected 1 __vyql_match subject, got %v", name, matches)
+		}
+		if prev, dup := seen[matches[0]]; dup {
+			t.Fatalf("match subject %q collided between %q and %q", matches[0], prev, name)
+		}
+		seen[matches[0]] = name
+	}
 }
