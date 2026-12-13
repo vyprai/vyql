@@ -1142,6 +1142,27 @@ func baseTypeName(c *csConv, n *tree_sitter.Node) string {
 	return c.text(n)
 }
 
+// csNameText returns the bare identifier a name node spells: the identifier itself, or — for
+// a generic name, which the grammar spells `name<type-arguments>` with no `name` field — the
+// identifier the type arguments are attached to. The generic spelling is what an invocation
+// writes (`_apiClient.GetAsync<MandateDetailUnion>(…)`), while the declaration, the callee
+// predicates and the resolution keys all use the bare name, so the type arguments have to be
+// dropped before the callee can be named or resolved.
+func (c *csConv) csNameText(n *tree_sitter.Node) string {
+	if n == nil {
+		return ""
+	}
+	switch c.kind(n) {
+	case "identifier":
+		return c.text(n)
+	case "generic_name":
+		if k := c.namedChildren(n); len(k) > 0 {
+			return c.csNameText(k[0])
+		}
+	}
+	return c.text(n)
+}
+
 // classMembers returns the data-member names (fields + properties) declared directly in a class
 // body, so a bare member reference in a method resolves to `this.<member>`.
 func (c *csConv) classMembers(body *tree_sitter.Node) []string {
@@ -1288,7 +1309,7 @@ func (c *csConv) expr(n *tree_sitter.Node) nir.Expr {
 		}
 		return nir.Const{Loc: L}
 	case "member_access_expression":
-		return nir.Attr{Base: c.expr(c.field(n, "expression")), Attr: c.text(c.field(n, "name")), Path: c.dotted(n), Loc: L}
+		return nir.Attr{Base: c.expr(c.field(n, "expression")), Attr: c.csNameText(c.field(n, "name")), Path: c.dotted(n), Loc: L}
 	case "element_access_expression":
 		var key nir.Expr
 		if sub := c.field(n, "subscript"); sub != nil {
@@ -1299,7 +1320,7 @@ func (c *csConv) expr(n *tree_sitter.Node) nir.Expr {
 		return nir.Index{Base: c.expr(c.field(n, "expression")), Key: key, Path: c.dotted(c.field(n, "expression")), Loc: L}
 	case "invocation_expression":
 		fn := c.field(n, "function")
-		path := c.dotted(fn)
+		path := c.csCalleePath(fn)
 		return nir.Call{Callee: c.expr(fn), Args: c.callArgs(c.field(n, "arguments")), Path: path, Method: lastSeg(path), Loc: L}
 	case "object_creation_expression":
 		typ := c.text(c.field(n, "type"))
@@ -1364,6 +1385,31 @@ func (c *csConv) expr(n *tree_sitter.Node) nir.Expr {
 		parts = append(parts, c.expr(ch))
 	}
 	return nir.Seq{Parts: parts, Loc: L}
+}
+
+// csCalleePath returns the callee path of an invocation's function node: dotted(), with a
+// generic type-argument group dropped from the LAST segment —
+// `_apiClient.GetAsync<MandateDetailUnion>` -> `_apiClient.GetAsync`. The declaration, the
+// resolution key and every callee predicate use the bare method name, and callee matching is
+// whole-dotted-segment, so a segment carrying `<…>` is a name nothing can match: the call site
+// could not be named at all, not even to label the sink where it stands.
+//
+// Only the invocation's own callee name drops them. The function-scope context tokens keep the
+// spelling as written (`call_path:session.Query<ContentItem, ContentItemIndex>`), where a
+// definition may deliberately ask what the generic argument names.
+func (c *csConv) csCalleePath(fn *tree_sitter.Node) string {
+	path := c.dotted(fn)
+	if path == "" || path == "?" {
+		return path
+	}
+	seg, prefix := path, ""
+	if i := strings.LastIndexByte(path, '.'); i >= 0 {
+		seg, prefix = path[i+1:], path[:i+1]
+	}
+	if i := strings.IndexByte(seg, '<'); i >= 0 {
+		seg = seg[:i]
+	}
+	return prefix + seg
 }
 
 func (c *csConv) dotted(n *tree_sitter.Node) string {

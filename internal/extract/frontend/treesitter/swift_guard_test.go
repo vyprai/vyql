@@ -190,21 +190,20 @@ func TestSwiftGuardExitCarriesTheFailedCondition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range ids {
-		n, ok, err := g.GetNode(id)
-		if err != nil || !ok {
-			t.Fatal(err)
-		}
-		seg := n.Region[strings.LastIndex(n.Region, "/")+1:]
-		if !strings.HasSuffix(seg, ".e") {
-			t.Fatalf("a guard's else-block exit was recorded in %s, not the failure arm", n.Region)
-		}
-		if n.Prop(usg.ExitGuardProp) != cond {
-			t.Fatalf("a guard's else-block exit carries guard %q, not the condition %s", n.Prop(usg.ExitGuardProp), cond)
-		}
-		return
+	if len(ids) != 1 {
+		t.Fatalf("expected 1 Exit marker for the guard's else block, got %d", len(ids))
 	}
-	t.Fatalf("no Exit marker was recorded for the guard's else block")
+	n, ok, err := g.GetNode(ids[0])
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	seg := n.Region[strings.LastIndex(n.Region, "/")+1:]
+	if !strings.HasSuffix(seg, ".e") {
+		t.Fatalf("a guard's else-block exit was recorded in %s, not the failure arm", n.Region)
+	}
+	if n.Prop(usg.ExitGuardProp) != cond {
+		t.Fatalf("a guard's else-block exit carries guard %q, not the condition %s", n.Prop(usg.ExitGuardProp), cond)
+	}
 }
 
 // A condition list mixes bindings and tests (`guard let u = e, check(u) != nil else`):

@@ -184,6 +184,93 @@ func TestListFilesWalksSkillSourceUnderDotClaude(t *testing.T) {
 	}
 }
 
+// A dist directory holds one of two things: a project's own build output, or an
+// imported upstream source tree — the BSD checkouts vendor whole upstreams
+// under external/<category>/<pkg>/dist, so every unbound file a scan of
+// netbsd/src has to read sits under one. The name cannot tell the two apart,
+// so the walk reads both and the per-file gates (size ceiling, minified-bundle
+// filter) sort out the build output by content. Both positions matter: nested
+// in a larger tree, and as a direct child of the scan root, which is what a
+// scan pointed at external/bsd/unbound itself sees.
+func TestListFilesWalksVendoredSourceUnderDist(t *testing.T) {
+	write := func(paths ...string) {
+		for _, path := range paths {
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("int main(void) { return 0; }\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cExts := map[string]bool{".c": true, ".h": true}
+
+	t.Run("nested in a larger tree", func(t *testing.T) {
+		dir := t.TempDir()
+		distSigcrypt := filepath.Join(dir, "external", "bsd", "unbound", "dist", "validator", "val_sigcrypt.c")
+		distDaemon := filepath.Join(dir, "external", "bsd", "unbound", "dist", "daemon", "unbound.c")
+		includeHeader := filepath.Join(dir, "external", "bsd", "unbound", "include", "unbound.h")
+		rootSource := filepath.Join(dir, "main.c")
+		dep := filepath.Join(dir, "node_modules", "left-pad", "index.js")
+		write(distSigcrypt, distDaemon, includeHeader, rootSource, dep)
+
+		files, err := ListFiles(dir, cExts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"external/bsd/unbound/dist/validator/val_sigcrypt.c",
+			"external/bsd/unbound/dist/daemon/unbound.c",
+			"external/bsd/unbound/include/unbound.h",
+			"main.c",
+		} {
+			if !hasPathSuffix(files, want) {
+				t.Fatalf("ListFiles pruned source at %s: %v", want, files)
+			}
+		}
+		entries := ListAllFiles(dir)
+		for _, want := range []string{
+			"external/bsd/unbound/dist/validator/val_sigcrypt.c",
+			"external/bsd/unbound/dist/daemon/unbound.c",
+		} {
+			if !hasEntrySuffix(entries, want) {
+				t.Fatalf("ListAllFiles pruned source at %s: %v", want, entries)
+			}
+		}
+		// Walking dist is not walking everything: dependency caches stay pruned.
+		if hasEntrySuffix(entries, "node_modules/left-pad/index.js") {
+			t.Fatalf("ListAllFiles included node_modules: %v", entries)
+		}
+	})
+
+	t.Run("direct child of the scan root", func(t *testing.T) {
+		dir := t.TempDir()
+		distSigcrypt := filepath.Join(dir, "dist", "validator", "val_sigcrypt.c")
+		includeHeader := filepath.Join(dir, "include", "unbound.h")
+		write(distSigcrypt, includeHeader)
+
+		files, err := ListFiles(dir, cExts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasPathSuffix(files, "dist/validator/val_sigcrypt.c") {
+			t.Fatalf("ListFiles pruned source under the root dist: %v", files)
+		}
+		if !hasPathSuffix(files, "include/unbound.h") {
+			t.Fatalf("ListFiles pruned the include header: %v", files)
+		}
+
+		// The counted walk is the one the scan pipeline buckets languages from.
+		entries, excluded := ListAllFilesCounted(dir, nil)
+		if !hasEntrySuffix(entries, "dist/validator/val_sigcrypt.c") {
+			t.Fatalf("ListAllFilesCounted pruned source under the root dist: %v", entries)
+		}
+		if excluded != 0 {
+			t.Fatalf("ListAllFilesCounted excluded %d files with no pruner", excluded)
+		}
+	})
+}
+
 // dropSettings is the -exclude shape a scan runs with: one file matched by
 // path, nothing skipped by name. It exists to pin that a walked .claude is
 // subject to the pruner like any other directory, not only that its files are
