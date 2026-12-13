@@ -11,6 +11,11 @@
 # test fail on any orphan at all.
 # the threat. Each line is `threat<TAB>language`.
 # ways:
+#
+# A corpus that ships exports/orphaned_sinks.tsv inside its own data root is held
+# to that list and not to this one, so the change binding a language's first check
+# for a threat retires the pair in the same tree. This file is the fallback, and
+# describes every corpus that ships no list of its own.
 crypto.CleartextStorage	c
 crypto.CleartextStorage	cpp
 crypto.CleartextStorage	csharp
@@ -86,7 +91,6 @@ injection.CodeInjection	ruby
 injection.CodeInjection	rust
 injection.CodeInjection	scala
 injection.CodeInjection	swift
-injection.CommandInjection	java
 injection.CommandInjection	solidity
 injection.CsvInjection	csharp
 injection.CsvInjection	go
@@ -144,7 +148,6 @@ request_forgery.Ssrf	csharp
 request_forgery.Ssrf	dart
 request_forgery.Ssrf	elixir
 request_forgery.Ssrf	groovy
-request_forgery.Ssrf	java
 request_forgery.Ssrf	kotlin
 request_forgery.Ssrf	lua
 request_forgery.Ssrf	objc

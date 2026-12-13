@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/vyprai/vyql/internal/bindings"
+	"github.com/vyprai/vyql/internal/extract/configmarker"
 	"github.com/vyprai/vyql/internal/extract/lowering"
 	"github.com/vyprai/vyql/internal/extract/nir"
 	"github.com/vyprai/vyql/internal/extract/parsecache"
@@ -110,6 +111,16 @@ func BuildGraph(paths []string, cache lowering.DeltaCache, opts Options) (usg.St
 		return nil, stats, err
 	}
 	tk.Mark("lower")
+	// Config-marker pairing: a whole-graph join, so it runs on the merged graph
+	// whatever the module caches hold (see the configmarker package).
+	for _, lang := range stats.Languages {
+		if lang == "rust" {
+			if err := configmarker.Apply(g); err != nil {
+				return nil, stats, err
+			}
+			break
+		}
+	}
 	// SCA runs before binding apply so SBOM/manifest packages join the import evidence
 	// that gates package-aware bindings (the generated catalog included).
 	sca.Apply(g, paths)

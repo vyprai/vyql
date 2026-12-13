@@ -3741,3 +3741,83 @@ binding vaultSymbolMasking {
 		t.Fatalf("binding still fired without the nested @Symbol: %+v", got)
 	}
 }
+
+// A field's declaration-site annotations reach the data layer as `field_annotation:` /
+// `field_annotation_arg:` context tokens (the Java frontend's spelling of what a
+// validation constraint on an entity field is), and those families are queryable
+// separately from `annotation`/`annotationArg` -- which name the annotations of the
+// declaration an event itself belongs to. This is the vocabulary that separates the two
+// revisions of a fix whose whole content is one annotation on one field.
+func TestFieldAnnotationContextFieldsMatchClassEvent(t *testing.T) {
+	sets, err := compileV2BindingsForTest(`
+module bindings.java.test;
+
+binding unvalidatedNicknameColumn {
+  query pattern presenceNode where node.scope == "class" and node.context.className in ["UserProfile"]
+    and not (node.context.fieldAnnotation contains "Pattern")
+  emit issue custom.UnvalidatedNicknameColumn at node
+}
+
+binding patternConstrainedColumn {
+  query pattern presenceNode where node.scope == "class" and node.context.fieldAnnotation contains "Pattern"
+    and node.context.fieldAnnotationArg contains "regexp="
+  emit issue custom.PatternConstrainedColumn at node
+}
+`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	spec := specFromBindingSet(firstBindingSet(t, sets))
+	if len(spec.Flags) != 2 {
+		t.Fatalf("expected two flag specs, got %#v", spec.Flags)
+	}
+	flags := map[string]flagSpec{}
+	for _, fl := range spec.Flags {
+		flags[fl.Concept] = fl
+	}
+	// the DSL names compile to the token families the frontend spells
+	constrained := flags["custom.PatternConstrainedColumn"]
+	var sawAnnotation, sawArg bool
+	for _, pred := range constrained.Predicates {
+		for _, v := range pred.Values {
+			if v == "field_annotation:Pattern" {
+				sawAnnotation = true
+			}
+			if strings.HasPrefix(v, "field_annotation_arg:regexp=") {
+				sawArg = true
+			}
+		}
+	}
+	if !sawAnnotation || !sawArg {
+		t.Fatalf("fieldAnnotation/fieldAnnotationArg did not compile to their token families: %#v", constrained.Predicates)
+	}
+
+	const vulnerableArgs = "class_name:UserProfile\x00class_modifier:public\x00field_annotation:Id" +
+		"\x00call_path:nickname.equals\x00function_name:update"
+	const fixedArgs = "class_name:UserProfile\x00class_modifier:public\x00field_annotation:Id" +
+		"\x00field_annotation:Pattern\x00field_annotation_arg:regexp=\"^[A-Za-z0-9_]+$\"" +
+		"\x00field_annotation_arg:Pattern:regexp=\"^[A-Za-z0-9_]+\"\x00function_name:update"
+
+	for _, tc := range []struct{ name, args string }{
+		{"vulnerable", vulnerableArgs},
+		{"fixed", fixedArgs},
+	} {
+		store := usg.NewInMemStore()
+		store.AddNode(usg.Node{ID: "entity", Type: "code.Call", Props: map[string]string{
+			"loc":         "UserProfile.java:4",
+			"callee_path": "analysis.class.context",
+			"method":      "context",
+			"str_args":    tc.args,
+		}})
+		fired := map[string]bool{}
+		for _, m := range spec.presenceApplicator().Apply(store) {
+			fired[m.Concept] = true
+		}
+		if got, want := fired["custom.UnvalidatedNicknameColumn"], tc.name == "vulnerable"; got != want {
+			t.Errorf("%s: unvalidatedNicknameColumn fired=%v, want %v (args %q)", tc.name, got, want, tc.args)
+		}
+		if got, want := fired["custom.PatternConstrainedColumn"], tc.name == "fixed"; got != want {
+			t.Errorf("%s: patternConstrainedColumn fired=%v, want %v (args %q)", tc.name, got, want, tc.args)
+		}
+	}
+}

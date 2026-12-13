@@ -3259,3 +3259,63 @@ func TestSiblingCallInsideAssignedInvokedFunctionResolves(t *testing.T) {
 		})
 	}
 }
+
+// A field's annotations ride the ClassDef itself, not a walk of its body, so a body the
+// parse cache summarized must yield the same class-context tokens a resident one would:
+// the deferred path flattens member evidence, and the class's own field facts cannot be
+// among the things it flattens away.
+func TestLowerClassContextCarriesFieldAnnotationsFromDeferredBody(t *testing.T) {
+	prog := nir.Program{Modules: []nir.Module{{
+		Key:  "app",
+		File: "Group.java",
+		Body: []nir.Stmt{nir.ClassDef{Name: "Group", Loc: "Group.java:1",
+			FieldAnnotations: []string{
+				"field_annotation:Pattern",
+				`field_annotation_arg:Pattern:regexp="^[a-z]+$"`,
+			},
+			Body: []nir.Stmt{
+				nir.BodyRef{Summarized: true, Summary: nir.BodySummary{ContextTokens: []string{"call:nope"}}},
+			}}},
+	}}}
+	g, err := Lower(prog, true)
+	if err != nil {
+		t.Fatalf("lower: %v", err)
+	}
+	args := classContextArgs(t, g, "Group")
+	for _, want := range []string{"field_annotation:Pattern", `field_annotation_arg:Pattern:regexp="^[a-z]+$"`} {
+		if !strings.Contains(args, want) {
+			t.Errorf("deferred body lost the class's field annotation %q: %q", want, args)
+		}
+	}
+}
+
+// The same tokens must not be able to push a member's declaration name past the cap:
+// field annotations are short and few, but they go in ahead of the member walk, so a
+// class that declares hundreds of members still names every one of them.
+func TestLowerClassContextFieldAnnotationsDoNotEatDeclarationNames(t *testing.T) {
+	const fillers = 600
+	var body []nir.Stmt
+	for i := 0; i < fillers; i++ {
+		body = append(body, nir.FuncDef{Name: "helper" + strconv.Itoa(i), Loc: "C.java:1",
+			ContextTokens: []string{"call:fill" + strconv.Itoa(i), "function_name:helper" + strconv.Itoa(i)}})
+	}
+	body = append(body, nir.FuncDef{Name: "writeReplace", Loc: "C.java:2",
+		ContextTokens: []string{"return_type:Object", "function_name:writeReplace"}})
+	anns := make([]string, 0, 512)
+	for i := 0; i < 512; i++ {
+		anns = append(anns, "field_annotation_arg:Column:name=col"+strconv.Itoa(i))
+	}
+	prog := nir.Program{Modules: []nir.Module{{
+		Key:  "app",
+		File: "C.java",
+		Body: []nir.Stmt{nir.ClassDef{Name: "Wide", Loc: "C.java:1", FieldAnnotations: anns, Body: body}},
+	}}}
+	g, err := Lower(prog, true)
+	if err != nil {
+		t.Fatalf("lower: %v", err)
+	}
+	args := classContextArgs(t, g, "Wide")
+	if !strings.Contains(args, "function_name:writeReplace") {
+		t.Errorf("field annotations ate the late member's declaration name: %q", args)
+	}
+}

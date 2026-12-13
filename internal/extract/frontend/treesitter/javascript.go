@@ -30,6 +30,12 @@ type jsConv struct {
 	exported    map[string]bool
 	siblings    map[string]*tree_sitter.Node
 	calleeFacts map[string][]string
+	// namespacePaths / namespaceFuncSites come from scanNamespaces, which runs before the
+	// module body is lowered: the dotted paths this module builds namespaces on, and the
+	// start-byte sites of the function expressions those namespaces' member assignments
+	// attach — the `Ns.fn = function …` statements exprStmt turns into FuncDefs.
+	namespacePaths     map[string]bool
+	namespaceFuncSites map[uint]bool
 }
 
 func jsParserFor(lang unsafe.Pointer) func() *tree_sitter.Parser {
@@ -66,6 +72,7 @@ func ExtractJavaScript(files []string, root string) (nir.Program, error) {
 		c.exported = c.exportedNames(root0)
 		c.siblings = c.jsSiblingFunctionBodies(root0)
 		c.calleeFacts = map[string][]string{}
+		c.scanNamespaces(root0)
 		body := append(c.jsModuleContext(root0), c.blockChildren(root0)...)
 		return nir.Module{Key: c.key, File: rel, Imports: c.imports(root0), Body: body}, true
 	}
@@ -1021,6 +1028,16 @@ func (c *jsConv) exportedNames(root *tree_sitter.Node) map[string]bool {
 		}
 		switch c.kind(n) {
 		case "export_statement":
+			// `export default <identifier>` is the ESM spelling of `module.exports = fn`
+			// below: the identifier it names — typically a module-level const arrow
+			// function (`const execa = …; export default execa`) — is the public entry.
+			// Only the `value` field is the default export; `export * as ns from …`
+			// names its namespace in a namespace_export node, not here.
+			if v := c.field(n, "value"); v != nil && c.kind(v) == "identifier" {
+				if name := c.text(v); name != "" {
+					out[name] = true
+				}
+			}
 			for _, ch := range c.namedChildren(n) {
 				if c.kind(ch) == "function_declaration" || c.kind(ch) == "generator_function_declaration" {
 					if name := c.text(c.field(ch, "name")); name != "" {
@@ -1029,6 +1046,23 @@ func (c *jsConv) exportedNames(root *tree_sitter.Node) map[string]bool {
 				} else if c.kind(ch) == "class_declaration" || c.kind(ch) == "abstract_class_declaration" {
 					if name := c.text(c.field(ch, "name")); name != "" {
 						out[name] = true
+					}
+				} else if c.kind(ch) == "lexical_declaration" || c.kind(ch) == "variable_declaration" {
+					// `export const <name> = <arrow function>` publishes the arrow as
+					// the API just as `export function` does. The function-valued test
+					// is the same one the declarator lowering applies, so a name is
+					// marked exactly when a FuncDef is emitted for it.
+					for _, d := range c.namedChildren(ch) {
+						if c.kind(d) != "variable_declarator" {
+							continue
+						}
+						name := c.field(d, "name")
+						if name == nil || c.kind(name) != "identifier" {
+							continue
+						}
+						if c.isJsFuncNode(c.field(d, "value")) || c.isFunctionLikeDeclarator(d) {
+							out[c.text(name)] = true
+						}
 					}
 				}
 			}
@@ -1140,7 +1174,12 @@ func (c *jsConv) jsModuleContext(root *tree_sitter.Node) []nir.Stmt {
 	}}}
 }
 
-func (c *jsConv) jsStructuredContextTokens(root *tree_sitter.Node) []string {
+// jsStructuredContextTokens walks root for the structured facts a binding can
+// name through node.context.*. The extra roots are walked for the same facts
+// but do not re-run the whole-text heuristics below, which read one function's
+// prose and are anchored on root: jsFunctionContext passes a signature's
+// default-parameter initializers there, and those are expressions, not prose.
+func (c *jsConv) jsStructuredContextTokens(root *tree_sitter.Node, extra ...*tree_sitter.Node) []string {
 	seen := map[string]bool{}
 	secretConfigVars := c.jsSecretConfigObjectVars(root)
 	var out []string
@@ -1217,6 +1256,21 @@ func (c *jsConv) jsStructuredContextTokens(root *tree_sitter.Node) []string {
 							add("public_runtime_secret_config_var:" + name)
 						}
 					}
+				}
+			}
+		case "augmented_assignment_expression":
+			// A distinct node kind from a plain assignment, so the arm above
+			// never sees one, and the operator it carries is the one fact the
+			// kind adds: `fillPool((size -= 0))` collapses a caller-controlled
+			// count to a single numeric read where `fillPool(size)` hands the
+			// value on as it arrived. Recorded in its own family with the
+			// operator verbatim -- which spellings are a reduction worth
+			// naming is a judgement for definitions, not for the frontend.
+			left, right := c.field(n, "left"), c.field(n, "right")
+			op := c.text(c.field(n, "operator"))
+			if lhs := c.jsContextPath(left); lhs != "" && op != "" {
+				if rhs := jsContextValue(c.text(right)); rhs != "" {
+					add("augassign:" + lhs + op + rhs)
 				}
 			}
 		case "array":
@@ -1320,6 +1374,9 @@ func (c *jsConv) jsStructuredContextTokens(root *tree_sitter.Node) []string {
 		}
 	}
 	walk(root)
+	for _, n := range extra {
+		walk(n)
+	}
 	return out
 }
 
@@ -3144,6 +3201,11 @@ func (c *jsConv) stmt(n *tree_sitter.Node) []nir.Stmt {
 		params := c.exportedFuncParams(n, exported, c.funcParams(n))
 		paramTypes := c.funcParamTypes(n)
 		body := c.funcBody(n)
+		// a TypeScript constructor parameter property runs `this.<name> = <name>` before
+		// the body; emit that store like the hand-written one (see paramPropertyStores).
+		if pre := c.paramPropertyStores(n); len(pre) > 0 {
+			body = append(pre, body...)
+		}
 		decorators := c.jsDecoratorTokens(n)
 		out := []nir.Stmt{nir.FuncDef{Name: name, Params: params, ParamTypes: paramTypes, Body: body, Loc: L, ContextTokens: c.jsFunctionContext(name, n), Decorators: decorators, ParamEntries: c.jsParamEntries(name, params, decorators), Exported: exported}}
 		// A factory function returns its API as an object literal of shorthand
@@ -3595,6 +3657,180 @@ func (c *jsConv) exportFuncName(left *tree_sitter.Node) string {
 	return ""
 }
 
+// scanNamespaces walks the statements that run at module load — the module top level, the
+// branches of its ifs, and the bodies of the IIFEs a module wraps itself in — and records
+// the namespaces it builds there: the dotted paths assigned an object literal (`var Ns = {}`,
+// `Ns = Ns || {}`, `Ns.Sub = {}`), and the function expressions a member assignment on such a
+// path attaches (`Ns.fn = function …`), keyed by the RHS node's start byte so exprStmt can
+// register them as function definitions. Only load-time statements count: a member store
+// inside a function body writes some runtime object, not the module's namespace surface, and
+// keeps the plain-write lowering it has always had.
+func (c *jsConv) scanNamespaces(root *tree_sitter.Node) {
+	c.namespacePaths = map[string]bool{}
+	c.namespaceFuncSites = map[uint]bool{}
+	for _, st := range c.namedChildren(root) {
+		c.scanNamespaceStmt(st)
+	}
+}
+
+func (c *jsConv) scanNamespaceStmt(n *tree_sitter.Node) {
+	switch c.kind(n) {
+	case "expression_statement":
+		for _, k := range c.namedChildren(n) {
+			c.scanNamespaceExpr(k)
+		}
+	case "statement_block":
+		for _, k := range c.namedChildren(n) {
+			c.scanNamespaceStmt(k)
+		}
+	case "if_statement":
+		c.scanNamespaceBranch(c.field(n, "consequence"))
+		c.scanNamespaceBranch(c.field(n, "alternative"))
+	case "lexical_declaration", "variable_declaration":
+		for _, d := range c.namedChildren(n) {
+			if c.kind(d) != "variable_declarator" {
+				continue
+			}
+			if name := c.field(d, "name"); name != nil && c.kind(name) == "identifier" &&
+				c.namespaceObjectInit(c.field(d, "value")) {
+				c.namespacePaths[c.text(name)] = true
+			}
+		}
+	}
+}
+
+// scanNamespaceBranch flattens one if-branch the way branchBody does (a block, an else_clause
+// wrapper, or a brace-less statement) so a guarded prologue —
+// `if (typeof Ns === 'undefined') { Ns = {} }` — counts as building the namespace.
+func (c *jsConv) scanNamespaceBranch(n *tree_sitter.Node) {
+	if n == nil {
+		return
+	}
+	switch c.kind(n) {
+	case "statement_block":
+		for _, k := range c.namedChildren(n) {
+			c.scanNamespaceStmt(k)
+		}
+	case "else_clause":
+		for _, k := range c.namedChildren(n) {
+			c.scanNamespaceBranch(k)
+		}
+	default:
+		c.scanNamespaceStmt(n)
+	}
+}
+
+func (c *jsConv) scanNamespaceExpr(n *tree_sitter.Node) {
+	switch c.kind(n) {
+	case "parenthesized_expression":
+		for _, k := range c.namedChildren(n) {
+			c.scanNamespaceExpr(k)
+		}
+	case "unary_expression":
+		if arg := c.unaryArg(n); arg != nil {
+			c.scanNamespaceExpr(arg)
+		}
+	case "call_expression":
+		// a module wrapped in an IIFE runs the wrapped statements at load, so the IIFE's
+		// body is module-level for namespace purposes
+		if fn := c.namespaceIIFEFunc(n); fn != nil {
+			if body := c.iifeBody(fn); body != nil {
+				for _, k := range c.namedChildren(body) {
+					c.scanNamespaceStmt(k)
+				}
+			}
+		}
+	case "assignment_expression":
+		c.scanNamespaceAssign(n)
+	}
+}
+
+// namespaceIIFEFunc returns the function node an IIFE call invokes, unwrapping the same
+// parenthesized-expression chain iife does, or nil when the call invokes anything else.
+func (c *jsConv) namespaceIIFEFunc(call *tree_sitter.Node) *tree_sitter.Node {
+	fn := c.field(call, "function")
+	if fn != nil && c.kind(fn) == "parenthesized_expression" {
+		if kids := c.namedChildren(fn); len(kids) > 0 {
+			fn = kids[0]
+		}
+	}
+	if c.isJsFuncNode(fn) {
+		return fn
+	}
+	return nil
+}
+
+// iifeBody returns a function node's statement_block body wherever the grammar put it —
+// the body field, or the first statement_block child (funcBody's lookup, without lowering).
+func (c *jsConv) iifeBody(fn *tree_sitter.Node) *tree_sitter.Node {
+	if body := c.field(fn, "body"); body != nil {
+		return body
+	}
+	for _, ch := range c.namedChildren(fn) {
+		if c.kind(ch) == "statement_block" {
+			return ch
+		}
+	}
+	return nil
+}
+
+func (c *jsConv) scanNamespaceAssign(assign *tree_sitter.Node) {
+	target := c.unwrapJsTransparentExpr(c.field(assign, "left"))
+	rhs := c.field(assign, "right")
+	if target == nil || rhs == nil {
+		return
+	}
+	switch c.kind(target) {
+	case "assignment_expression": // `a = b = …` binds rightward first
+		c.scanNamespaceAssign(target)
+		return
+	case "identifier", "member_expression":
+	default:
+		return
+	}
+	if c.namespaceObjectInit(rhs) {
+		c.namespacePaths[c.dotted(target)] = true
+		return
+	}
+	// `Ns.fn = function …` attaches a helper to a namespace the module built (the DIRECT
+	// parent path was assigned an object literal), so exprStmt registers the body.
+	if c.isJsFuncNode(rhs) {
+		if p := c.dotted(target); strings.Count(p, ".") > 0 {
+			if i := strings.LastIndex(p, "."); c.namespacePaths[p[:i]] {
+				c.namespaceFuncSites[rhs.StartByte()] = true
+			}
+		}
+	}
+}
+
+// namespaceObjectInit reports whether an initialiser builds a namespace object: an EMPTY
+// object literal, or a default/guard around one (`Ns || {}`, `Ns ?? {}`, `cond ? Ns : {}`).
+// Empty is the whole test: `{}` says "an object whose members all arrive later, by member
+// assignment", which is what a namespace is, while a populated literal (`X.prototype =
+// {method: function …}`) describes a complete record whose members are already in place —
+// registering the member assignments a library layers onto such a record (jQuery.fn) would
+// resolve every application `.load()`/`.index()` into the library's internals.
+func (c *jsConv) namespaceObjectInit(v *tree_sitter.Node) bool {
+	v = c.unwrapJsTransparentExpr(v)
+	if v == nil {
+		return false
+	}
+	switch c.kind(v) {
+	case "object":
+		return len(c.namedChildren(v)) == 0
+	case "binary_expression":
+		switch c.text(c.field(v, "operator")) {
+		case "||", "&&", "??":
+			return c.namespaceObjectInit(c.field(v, "left")) || c.namespaceObjectInit(c.field(v, "right"))
+		}
+	case "ternary_expression":
+		return c.namespaceObjectInit(c.field(v, "consequence")) || c.namespaceObjectInit(c.field(v, "alternative"))
+	case "assignment_expression":
+		return c.namespaceObjectInit(c.field(v, "right"))
+	}
+	return false
+}
+
 func (c *jsConv) exprStmt(inner *tree_sitter.Node, L string) []nir.Stmt {
 	switch c.kind(inner) {
 	case "parenthesized_expression":
@@ -3661,6 +3897,24 @@ func (c *jsConv) exprStmt(inner *tree_sitter.Node, L string) []nir.Stmt {
 					exported := !strings.HasPrefix(name, "_")
 					params = c.exportedFuncParams(rhs, exported, params)
 					return []nir.Stmt{nir.FuncDef{Name: name, Params: params, ParamTypes: paramTypes, Body: c.funcBody(rhs), Loc: L, ContextTokens: c.jsFunctionContext(name, rhs), ParamEntries: c.jsParamEntries(name, params, nil), Exported: exported}}
+				}
+			}
+			// `Ns.fn = function …` — a member assignment attaching a helper to a namespace
+			// object this module built (`var Ns = {}` / `Ns = Ns || {}` / `Ns.Sub = {}` at
+			// load). Emit the FuncDef the exports and constructor spellings above already
+			// emit for their forms, named by the property, so a dotted call `Ns.fn(x)` /
+			// `Ns.Sub.fn(x)` resolves to the body; without it the call has no callee body
+			// and the argument's taint terminates at the call site. scanNamespaces holds
+			// the qualifying sites (a member store anywhere else writes some runtime
+			// object and keeps the plain-write lowering it has always had).
+			if c.namespaceFuncSites[rhs.StartByte()] {
+				if name := c.text(c.field(left, "property")); name != "" {
+					params := c.funcParams(rhs)
+					paramTypes := c.funcParamTypes(rhs)
+					if len(params) == 0 {
+						params = c.paramsFromFunctionText(inner)
+					}
+					return []nir.Stmt{nir.FuncDef{Name: name, Params: params, ParamTypes: paramTypes, Body: c.funcBody(rhs), Loc: L, ContextTokens: c.jsFunctionContext(name, rhs), ParamEntries: c.jsParamEntries(name, params, nil)}}
 				}
 			}
 		}
@@ -4026,10 +4280,62 @@ func (c *jsConv) funcBody(n *tree_sitter.Node) []nir.Stmt {
 		}
 	}
 	out := c.body(body)
+	if pre := c.defaultParamInits(n); len(pre) > 0 {
+		out = append(pre, out...)
+	}
 	if pre := c.patternParamBindings(n); len(pre) > 0 {
 		out = append(pre, out...)
 	}
 	return out
+}
+
+// defaultParamInits lowers the initializer each defaulted parameter carries:
+// `generate(seed = new Uint8Array(32))` evaluates that initializer at entry, on
+// the invocations that pass nothing for the slot, so it is code the function
+// runs and belongs in the graph — the same nodes it would have lowered to had
+// the author written the `if (seed === undefined) seed = new Uint8Array(32);`
+// the signature abbreviates. Without it the initializer reaches no node at all,
+// and a binding for the signature's call has nothing to attach to.
+//
+// The assignment sits behind a guard so the parameter KEEPS the value a caller
+// does pass: the branch merge yields a value that is either the argument or the
+// initializer, never the initializer alone. A destructuring pattern carrying a
+// default (`{a, b} = {}`) names no single slot to bind, so it is left to
+// patternParamBindings.
+func (c *jsConv) defaultParamInits(fn *tree_sitter.Node) []nir.Stmt {
+	params := c.paramsFieldOf(fn)
+	if params == nil || c.kind(params) == "identifier" {
+		return nil
+	}
+	var out []nir.Stmt
+	for _, ch := range c.namedChildren(params) {
+		pat, init := c.paramDefault(ch)
+		if init == nil || pat == nil || c.kind(pat) != "identifier" {
+			continue
+		}
+		name := c.text(pat)
+		L := c.loc(init)
+		out = append(out, nir.If{
+			Cond: nir.BinOp{Op: "==", Left: nir.Name{ID: name, Loc: L}, Right: nir.Const{Value: "undefined", Loc: L}, Loc: L},
+			Then: []nir.Stmt{nir.Assign{Targets: []string{name}, Value: c.expr(init), Loc: L}},
+			Loc:  L,
+		})
+	}
+	return out
+}
+
+// paramDefault returns the binding pattern and the initializer of a parameter
+// that carries a default value. JavaScript spells the form `assignment_pattern`
+// (left/right); TypeScript wraps it in `required_parameter`/`optional_parameter`
+// (pattern/value). The initializer is nil when the parameter has no default.
+func (c *jsConv) paramDefault(ch *tree_sitter.Node) (*tree_sitter.Node, *tree_sitter.Node) {
+	switch c.kind(ch) {
+	case "assignment_pattern":
+		return c.field(ch, "left"), c.field(ch, "right")
+	case "required_parameter", "optional_parameter":
+		return c.field(ch, "pattern"), c.field(ch, "value")
+	}
+	return nil, nil
 }
 
 // patternParamBindings lowers the names a destructuring parameter introduces
@@ -4055,6 +4361,62 @@ func (c *jsConv) patternParamBindings(fn *tree_sitter.Node) []nir.Stmt {
 		out = append(out, nir.Assign{Targets: rest, Value: nir.Name{ID: slot, Loc: loc}, Decl: true, Loc: loc})
 	}
 	return out
+}
+
+// paramPropertyStores lowers the implicit member stores a TypeScript constructor parameter
+// property makes: `constructor(private toolExecutor: Fn) {}` runs `this.toolExecutor =
+// toolExecutor` before the body does. The store is what makes the property a real field the
+// class's other methods see -- without it the parameter is a plain local, and the value a
+// construction site passed for it exists nowhere on the object.
+func (c *jsConv) paramPropertyStores(fn *tree_sitter.Node) []nir.Stmt {
+	params := c.paramsFieldOf(fn)
+	if params == nil {
+		return nil
+	}
+	var out []nir.Stmt
+	for _, ch := range c.namedChildren(params) {
+		field := c.paramPropertyName(ch)
+		if field == "" {
+			continue
+		}
+		L := c.loc(ch)
+		// the member-write lowering of `this.<field> = <field>` (see exprStmt): a path
+		// call with no method, so the store is spelled exactly as a hand-written one.
+		out = append(out, nir.ExprStmt{Value: nir.Call{
+			Callee: nir.Attr{Base: nir.Name{ID: "this", Loc: L}, Attr: field, Path: "this." + field, Loc: L},
+			Args:   []nir.Expr{nir.Name{ID: field, Loc: L}},
+			Path:   "this." + field,
+			Loc:    L,
+		}})
+	}
+	return out
+}
+
+// paramPropertyName returns the property a constructor parameter declares when it is a
+// TypeScript parameter property -- a parameter whose accessibility (`private`/`public`/
+// `protected`) or `readonly` modifier makes it bind `this.<name> = <name>` on construction.
+// "" when the parameter is a plain one. The modifiers precede the pattern in the grammar, and
+// `readonly` is an anonymous token, so the prefix is read off the raw children.
+func (c *jsConv) paramPropertyName(ch *tree_sitter.Node) string {
+	switch c.kind(ch) {
+	case "required_parameter", "optional_parameter":
+	default:
+		return ""
+	}
+	pat := c.field(ch, "pattern")
+	if pat == nil || c.kind(pat) != "identifier" {
+		return ""
+	}
+	for _, mod := range children(ch) {
+		if sameTSNode(mod, pat) {
+			return "" // the pattern ends the modifier prefix: none was present
+		}
+		switch c.kind(mod) {
+		case "accessibility_modifier", "readonly":
+			return c.text(pat)
+		}
+	}
+	return ""
 }
 
 func (c *jsConv) exportedFuncParams(fn *tree_sitter.Node, exported bool, params []string) []string {
@@ -4119,9 +4481,32 @@ func (c *jsConv) jsFunctionContext(name string, n *tree_sitter.Node) []string {
 		bodyText,
 		strings.Join(strings.Fields(bodyText), ""),
 	}
-	tokens = append(tokens, c.jsStructuredContextTokens(body)...)
+	tokens = append(tokens, c.jsStructuredContextTokens(body, c.defaultParamInitNodes(n)...)...)
 	tokens = append(tokens, c.jsDelegatedContextTokens(name, c.funcParams(n), body)...)
 	return tokens
+}
+
+// defaultParamInitNodes returns the initializer expression each defaulted
+// parameter carries. jsFunctionContext reads the body alone by construction,
+// and a signature's initializer is code the function runs on entry — the same
+// code defaultParamInits lowers into its graph — so a binding naming what the
+// function calls has to see it. The nodes are the initializer expressions
+// themselves, never the parameter's pattern: a defaulted parameter is not a
+// call the function makes, and reading it as one would let a binding mistake
+// the signature's shape for its behaviour.
+func (c *jsConv) defaultParamInitNodes(fn *tree_sitter.Node) []*tree_sitter.Node {
+	params := c.paramsFieldOf(fn)
+	if params == nil || c.kind(params) == "identifier" {
+		return nil
+	}
+	var out []*tree_sitter.Node
+	for _, ch := range c.namedChildren(params) {
+		_, init := c.paramDefault(ch)
+		if init != nil {
+			out = append(out, init)
+		}
+	}
+	return out
 }
 
 // jsFuncBodyNode returns the node a function's facts are collected from: the
@@ -4906,7 +5291,9 @@ func (c *jsConv) expr(n *tree_sitter.Node) nir.Expr {
 		}
 	case "arrow_function", "function_expression", "function":
 		// a single bare arrow param `v => …` is under the `parameter` field, not `parameters`.
-		return nir.Lambda{Params: c.funcParams(n), ParamTypes: c.funcParamTypes(n), Body: c.funcBody(n), Loc: L, ContextTokens: c.jsFunctionContext("<lambda>", n)}
+		// A function expression binds a `this` of its own at every call; an arrow keeps the
+		// lexical one, so only the former reports BindsThis (see nir.Lambda).
+		return nir.Lambda{Params: c.funcParams(n), ParamTypes: c.funcParamTypes(n), Body: c.funcBody(n), Loc: L, ContextTokens: c.jsFunctionContext("<lambda>", n), BindsThis: c.kind(n) != "arrow_function"}
 	case "binary_expression":
 		op := c.text(c.field(n, "operator"))
 		left, right := c.expr(c.field(n, "left")), c.expr(c.field(n, "right"))

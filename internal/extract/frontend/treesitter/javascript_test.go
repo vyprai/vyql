@@ -9,6 +9,7 @@ import (
 	"github.com/vyprai/vyql/internal/extract/frontend/treesitter"
 	"github.com/vyprai/vyql/internal/extract/lowering"
 	"github.com/vyprai/vyql/internal/extract/nir"
+	"github.com/vyprai/vyql/internal/usg"
 )
 
 func TestTypeScriptAbstractClassMethodsAreExtracted(t *testing.T) {
@@ -312,6 +313,151 @@ function addExternalEntities(externalEntities) {
 	}
 	if !fn.Exported {
 		t.Fatalf("this-assigned helper on exported class should be marked exported; fn=%#v", fn)
+	}
+}
+
+// A library whose whole public API is one const arrow function — execa's
+// `const execa = (cmd, opts) => …; export default execa;` — publishes the entry
+// point under the default export, not under `export function`. The exported-name
+// walk has to name the identifier the default export points at, or the function's
+// parameters are never library entry points.
+func TestJavaScriptDefaultExportedConstArrowIsPublicEntry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "execa.js")
+	src := []byte(`
+const execa = (command, options) => {
+  return childProcess.spawn(command, options);
+};
+
+export default execa;
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prog, err := treesitter.ExtractJavaScript([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn, ok := findFuncDef(prog, "execa")
+	if !ok {
+		t.Fatalf("default-exported const arrow was not extracted; program=%#v", prog)
+	}
+	if !fn.Exported {
+		t.Fatalf("default-exported const arrow should be marked exported; fn=%#v", fn)
+	}
+	g, err := lowering.Lower(prog, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !paramIsPublicEntry(g, "execa", "command") {
+		t.Fatalf("default-exported const arrow's parameter is not a public entry point")
+	}
+}
+
+// The named-export spelling of the same API: `export const execa = (cmd, opts) => …`.
+func TestJavaScriptExportedConstArrowIsPublicEntry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "execa.js")
+	src := []byte(`
+export const execa = (command, options) => {
+  return childProcess.spawn(command, options);
+};
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prog, err := treesitter.ExtractJavaScript([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn, ok := findFuncDef(prog, "execa")
+	if !ok {
+		t.Fatalf("exported const arrow was not extracted; program=%#v", prog)
+	}
+	if !fn.Exported {
+		t.Fatalf("exported const arrow should be marked exported; fn=%#v", fn)
+	}
+	g, err := lowering.Lower(prog, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !paramIsPublicEntry(g, "execa", "command") {
+		t.Fatalf("exported const arrow's parameter is not a public entry point")
+	}
+}
+
+// The TypeScript grammar gives typed parameters a different shape
+// (required_parameter/optional_pattern), so the same two export forms are probed
+// through it: a .ts source whose API is a default-exported const arrow.
+func TestTypeScriptDefaultExportedConstArrowIsPublicEntry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "execa.ts")
+	src := []byte(`
+const execa = (command: string, options?: Options) => {
+  return childProcess.spawn(command, options);
+};
+
+export default execa;
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prog, err := treesitter.ExtractJavaScript([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn, ok := findFuncDef(prog, "execa")
+	if !ok {
+		t.Fatalf("default-exported const arrow was not extracted; program=%#v", prog)
+	}
+	if !fn.Exported {
+		t.Fatalf("default-exported const arrow should be marked exported; fn=%#v", fn)
+	}
+	g, err := lowering.Lower(prog, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !paramIsPublicEntry(g, "execa", "command") {
+		t.Fatalf("default-exported const arrow's parameter is not a public entry point")
+	}
+}
+
+// The precision side of the same walk: a const arrow nobody exports stays an
+// internal helper, so its parameters are reached by ordinary propagation only.
+func TestJavaScriptUnexportedConstArrowIsNotPublicEntry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "execa.js")
+	src := []byte(`
+const execa = (command, options) => {
+  return childProcess.spawn(command, options);
+};
+
+const wrapper = (command) => execa(command);
+`)
+	if err := os.WriteFile(path, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prog, err := treesitter.ExtractJavaScript([]string{path}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn, ok := findFuncDef(prog, "execa")
+	if !ok {
+		t.Fatalf("const arrow was not extracted; program=%#v", prog)
+	}
+	if fn.Exported {
+		t.Fatalf("unexported const arrow must not be marked exported; fn=%#v", fn)
+	}
+	g, err := lowering.Lower(prog, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paramIsPublicEntry(g, "execa", "command") {
+		t.Fatalf("unexported const arrow's parameter must not be a public entry point")
 	}
 }
 
@@ -1747,6 +1893,18 @@ export class MixedScheduler implements Scheduler {
 	if !seen {
 		t.Fatalf("vulnerable MixedScheduler shared-runner token was not emitted; nodes=%#v", nodes)
 	}
+}
+
+// paramIsPublicEntry reports whether a function's parameter node carries the
+// `exported` prop — what the library param-source applicator gates on, so a
+// public API's parameters can be labelled sources.
+func paramIsPublicEntry(g usg.Store, fn, name string) bool {
+	id := paramOf(g, fn, name)
+	if id == "" {
+		return false
+	}
+	n, ok, err := g.GetNode(id)
+	return err == nil && ok && n.Prop("exported") == "true"
 }
 
 func findFuncDef(prog nir.Program, name string) (nir.FuncDef, bool) {

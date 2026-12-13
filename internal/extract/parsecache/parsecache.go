@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"hash"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -138,8 +139,11 @@ func execSalt() []byte {
 
 // Key derives the cache key for a file's parse result. The absolute path selects the
 // extractor (ext→language), and root+abs reproduce the module's path-derived Key/File, so a
-// hit on (root, abs, content) yields an identical module; content makes edits miss.
-func (c *Cache) Key(root, abs string, content []byte) string {
+// hit on (root, abs, content) yields an identical module; content makes edits miss. extra
+// stands for everything besides the file's own bytes the module body depends on — a
+// frontend-wide index, say — so a body built against one value of it is never replayed under
+// another. nil for the frontends whose bodies are a function of their own file alone.
+func (c *Cache) Key(root, abs string, content, extra []byte) string {
 	if c == nil {
 		return ""
 	}
@@ -150,7 +154,18 @@ func (c *Cache) Key(root, abs string, content []byte) string {
 	h.Write([]byte(abs))
 	h.Write([]byte{0})
 	h.Write(content)
+	writeExtra(h, extra)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// writeExtra folds a key extension into a hash. Separated out so an empty extension leaves
+// the digest — and therefore every key a frontend without one derives — untouched.
+func writeExtra(h hash.Hash, extra []byte) {
+	if len(extra) == 0 {
+		return
+	}
+	h.Write([]byte{0})
+	h.Write(extra)
 }
 
 // Get returns the cached module for key, if present and decodable.
@@ -194,7 +209,9 @@ func (c *Cache) putModule(key string, m nir.Module) bool {
 // to the file's content key, so an unchanged file (same size+mtime) resolves to its parsed
 // module without being read or hashed — the dominant cost on a warm re-scan of a large tree.
 // The salt folds in the binary identity, so a rebuilt scanner invalidates stat entries too.
-func (c *Cache) statKey(root, abs string, size, mtimeNs int64) string {
+// extra carries whatever the matching content key was extended with, so the two paths agree
+// on which extension a cached module was built against.
+func (c *Cache) statKey(root, abs string, size, mtimeNs int64, extra []byte) string {
 	h := sha256.New()
 	h.Write(c.salt)
 	h.Write([]byte("stat\x00"))
@@ -205,6 +222,7 @@ func (c *Cache) statKey(root, abs string, size, mtimeNs int64) string {
 	h.Write([]byte(strconv.FormatInt(size, 10)))
 	h.Write([]byte{0})
 	h.Write([]byte(strconv.FormatInt(mtimeNs, 10)))
+	writeExtra(h, extra)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -237,8 +255,8 @@ func decodeHeader(raw []byte) (statHeader, bool) {
 // elsewhere invalidating the cached body sub-graph). One batched read transaction. Files that
 // changed or were never cached are absent. Like most build caches this trusts size+mtime; a
 // content change preserving both (rare; editors bump mtime) is missed — `vyql cache clear`
-// forces a rebuild.
-func (c *Cache) PrefetchStubs(root string, files []string) map[string]nir.Module {
+// forces a rebuild. extra is the key extension the caller's content keys carry, if any.
+func (c *Cache) PrefetchStubs(root string, files []string, extra []byte) map[string]nir.Module {
 	if c == nil || len(files) == 0 {
 		return nil
 	}
@@ -249,7 +267,7 @@ func (c *Cache) PrefetchStubs(root string, files []string) map[string]nir.Module
 		if err != nil {
 			continue
 		}
-		sk := c.statKey(root, f, fi.Size(), fi.ModTime().UnixNano())
+		sk := c.statKey(root, f, fi.Size(), fi.ModTime().UnixNano(), extra)
 		statKeys = append(statKeys, sk)
 		statKeyFile[sk] = f
 	}
@@ -278,15 +296,16 @@ func (c *Cache) AuxStatKeys(root string, files []string, ns string) map[string]s
 		if err != nil {
 			continue
 		}
-		out[f] = "aux\x00" + ns + "\x00" + c.statKey(root, f, fi.Size(), fi.ModTime().UnixNano())
+		out[f] = "aux\x00" + ns + "\x00" + c.statKey(root, f, fi.Size(), fi.ModTime().UnixNano(), nil)
 	}
 	return out
 }
 
 // PutStat records the stat→header mapping after a (re)parse so the next scan can build a stub
 // without reading the file. Called whenever a content key is known valid for the file's current
-// stat (fresh parse, or a content hit where only the mtime moved).
-func (c *Cache) PutStat(root, abs, contentKey string, m nir.Module) {
+// stat (fresh parse, or a content hit where only the mtime moved). extra is the key extension
+// the content key carries, so the stat entry lands where the matching prefetch looks.
+func (c *Cache) PutStat(root, abs, contentKey string, m nir.Module, extra []byte) {
 	if c == nil || contentKey == "" {
 		return
 	}
@@ -294,7 +313,7 @@ func (c *Cache) PutStat(root, abs, contentKey string, m nir.Module) {
 	if err != nil {
 		return
 	}
-	c.PutRaw(c.statKey(root, abs, fi.Size(), fi.ModTime().UnixNano()),
+	c.PutRaw(c.statKey(root, abs, fi.Size(), fi.ModTime().UnixNano(), extra),
 		encodeHeader(statHeader{ContentKey: contentKey, Key: m.Key, File: m.File, Hash: m.Hash}))
 }
 
