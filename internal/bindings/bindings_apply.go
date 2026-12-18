@@ -1121,7 +1121,7 @@ func flagApplicatorNodeTypes(flags []flagSpec, crossLang bool) []string {
 	all := func() []string {
 		out := append([]string{}, base...)
 		if crossLang {
-			out = append(out, "sbom.PackageVersion")
+			out = append(out, "sbom.PackageVersion", "cbom.CryptoAsset")
 		}
 		return out
 	}
@@ -1166,6 +1166,7 @@ func flagApplicatorNodeTypes(flags []flagSpec, crossLang bool) []string {
 	}
 	if crossLang {
 		add("sbom.PackageVersion")
+		add("cbom.CryptoAsset")
 	}
 	return out
 }
@@ -1202,7 +1203,7 @@ func (spec bindingSpec) matchPresenceApplicator() Applicator {
 			}
 			nodeTypes := []string{"code.Call", "code.Attr", "code.Seq", "code.Subscript", "code.BinOp", "code.Unary", "code.Literal", "code.Const", "code.Function", "code.Class", "code.Import"}
 			if crossLang {
-				nodeTypes = append(nodeTypes, "sbom.PackageVersion")
+				nodeTypes = append(nodeTypes, "sbom.PackageVersion", "cbom.CryptoAsset")
 			}
 			var collectionIdx collectionFlowIndex
 			needsScope := controlSpecsNeedScope(spec.Marks)

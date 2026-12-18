@@ -413,13 +413,17 @@ func (e *Engine) advisoryContext(nodeID string) []string {
 	if raw == "" {
 		return nil
 	}
-	var id, reason string
+	var id, reason, pqcReason, cbomReason string
 	for _, tok := range strings.Split(raw, "\x00") {
 		switch {
 		case strings.HasPrefix(tok, "advisory_reason="):
 			reason = strings.TrimPrefix(tok, "advisory_reason=")
 		case strings.HasPrefix(tok, "advisory="):
 			id = strings.TrimPrefix(tok, "advisory=")
+		case strings.HasPrefix(tok, "pqc_reason="):
+			pqcReason = strings.TrimPrefix(tok, "pqc_reason=")
+		case strings.HasPrefix(tok, "cbom_reason="):
+			cbomReason = strings.TrimPrefix(tok, "cbom_reason=")
 		}
 	}
 	var out []string
@@ -428,6 +432,12 @@ func (e *Engine) advisoryContext(nodeID string) []string {
 	}
 	if reason != "" {
 		out = append(out, reason)
+	}
+	if pqcReason != "" {
+		out = append(out, pqcReason)
+	}
+	if cbomReason != "" {
+		out = append(out, cbomReason)
 	}
 	return out
 }

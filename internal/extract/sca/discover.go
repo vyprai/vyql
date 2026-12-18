@@ -97,6 +97,13 @@ func Apply(g usg.Store, paths []string) {
 				ecos["npm"] = true
 			}
 		}
+		for _, f := range bomJSONFiles(entries) {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				continue
+			}
+			_ = ApplyBOMJSON(g, b, relFrom(root, f), ecos)
+		}
 	}
 	if len(ecos) == 0 {
 		return
@@ -104,6 +111,7 @@ func Apply(g usg.Store, paths []string) {
 	_ = LinkReachability(g)
 	for eco := range ecos {
 		_, _, _, _ = Analyze(g, eco)
+		_, _ = AnalyzePQC(g, eco)
 	}
 }
 
@@ -162,6 +170,24 @@ func vendoredJSFiles(entries []treesitter.Entry) []string {
 			continue
 		}
 		if info, err := os.Stat(e.Path); err == nil && info.Size() <= maxVendoredJSSize {
+			out = append(out, e.Path)
+		}
+	}
+	return out
+}
+
+func bomJSONFiles(entries []treesitter.Entry) []string {
+	const maxBOMJSONSize = 16 << 20
+	var out []string
+	for _, e := range entries {
+		if e.Ext != ".json" {
+			continue
+		}
+		switch e.Base {
+		case "package.json", "package-lock.json", "composer.lock", "tsconfig.json", "jsconfig.json":
+			continue
+		}
+		if info, err := os.Stat(e.Path); err == nil && info.Size() <= maxBOMJSONSize {
 			out = append(out, e.Path)
 		}
 	}

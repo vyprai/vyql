@@ -23,7 +23,9 @@ func (r *RecordingStore) AddLabel(nodeID string, l Label) error {
 // AlwaysListed reports node types that a binding subset view must always expose regardless of
 // which modules are being relabeled: import and SBOM nodes, because package-evidence gathering
 // scans all of them.
-func AlwaysListed(t string) bool { return t == "code.Import" || t == "sbom.PackageVersion" }
+func AlwaysListed(t string) bool {
+	return t == "code.Import" || t == "sbom.PackageVersion" || t == "cbom.CryptoAsset"
+}
 
 // SubsetStore is a read view whose type-indexed listings (NodesOfType, AllNodes) return only a
 // PRECOMPUTED node subset, so a binding phase iterates O(subset) per binding instead of

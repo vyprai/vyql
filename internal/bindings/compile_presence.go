@@ -680,6 +680,24 @@ func v2PresenceValuePrefix(field string) string {
 		return "status="
 	case "reachable":
 		return "reachable="
+	case "pqcStatus":
+		return "pqc_status="
+	case "cbomAssetType":
+		return "cbom_asset_type="
+	case "cbomName":
+		return "cbom_name="
+	case "cbomFamily":
+		return "cbom_family="
+	case "cbomPrimitive":
+		return "cbom_primitive="
+	case "cbomQuantumLevel":
+		return "cbom_quantum_level="
+	case "cbomClassicalLevel":
+		return "cbom_classical_level="
+	case "cbomIsHybrid":
+		return "cbom_is_hybrid="
+	case "cbomOid":
+		return "cbom_oid="
 	case "shellBridge":
 		return "shell_bridge:"
 	case "startupOrder":
