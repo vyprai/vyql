@@ -352,6 +352,8 @@ func normalizeEco(eco string) string {
 		return "rubygems"
 	case "composer", "php":
 		return "php"
+	case "nuget", "dotnet":
+		return "nuget"
 	case "deb", "rpm", "apk", "alpm", "conan", "c", "cpp", "generic", "":
 		return "generic"
 	default:
